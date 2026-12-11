@@ -1250,6 +1250,32 @@ describe("document rendering", () => {
     expect(viewer.render(80).join("\n")).toContain("const value = 1;");
   });
 
+  it("renders Markdown again after leaving its diff", async () => {
+    const { root, filePath } = await createChangedFile("README.md", "# Title\n\nBody\n", "# Title\n\nChanged body\n");
+    const viewer = createViewer({ getRoot: () => root, projectCwd: root }, theme, () => {});
+    viewer.setFile({ name: "README.md", path: filePath, isDirectory: false, gitStatus: " M" });
+    expect(viewer.render(80)[0]).toContain("[DIFF]");
+    viewer.handleInput("d");
+    const rendered = viewer.render(80);
+    expect(rendered[0]).toContain("[RENDERED]");
+    expect(rendered.join("\n")).not.toContain("# Title");
+  });
+
+  it("keeps a preview rendered after its file is briefly unreadable", async () => {
+    const filePath = await createSourceFile("# Title\n\nBody\n", "README.md");
+    const preview = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir(), readOnly: true }, theme, () => {});
+    preview.setFile({ name: "README.md", path: filePath, isDirectory: false });
+    expect(preview.render(80)[0]).toContain("[RENDERED]");
+
+    await rm(filePath);
+    expect(preview.render(80).join("\n")).toContain("Error loading file");
+    await writeFile(filePath, "# Title\n\nBody again\n");
+    const restored = preview.render(80);
+    expect(restored[0]).toContain("[RENDERED]");
+    expect(restored.join("\n")).toContain("Body again");
+    expect(restored.join("\n")).not.toContain("# Title");
+  });
+
   it("renders .markdown files like .md files", async () => {
     const filePath = await createSourceFile("# Notes\n\nBody\n", "notes.markdown");
     const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, () => {});

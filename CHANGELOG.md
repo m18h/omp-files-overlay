@@ -12,6 +12,9 @@ All notable changes to this extension will be documented in this file.
 - `@` content search uses omp's native search and lists up to 200 matching files.
 - Agent-modified markers follow omp's `write` and multi-file `edit` tool calls.
 
+### Fixed
+- Markdown no longer stays raw after a diff or a briefly unreadable file: leaving a diff with `d` and a preview whose file was momentarily missing render again.
+
 ### Removed
 - The Pi package manifest, npm publishing files, and the benchmark harness.
 - `+` / `-` panel resizing: the fullscreen overlay always fills the terminal.

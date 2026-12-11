@@ -281,7 +281,7 @@ export function createViewer(
     } else {
       viewport.restoreAnchor(viewportAnchor, preserveSelection);
     }
-    state.renderDocument = result.rendered;
+    // A diff, error, or placeholder load is not rendered, but the next load should still render.
     state.lastRenderWidth = width;
     if (search.snapshot().query) revealSearchLine(search.refresh(searchableLines(), true));
   }
