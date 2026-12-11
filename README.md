@@ -10,11 +10,9 @@ The port exists because omp replaced Pi's pi-tui component API, so the original 
 
 ## Screenshots
 
-![Browser with preview](demo.png)
+![Fullscreen browser with the file tree and a preview of the selected file](demo.png)
 
-![Selected lines and comment editor](demo2.png)
-
-The screenshots are from the original Pi extension, which draws the same views in a bordered floating overlay.
+![Fullscreen viewer with selected lines and the comment editor](demo2.png)
 
 ## Install
 
