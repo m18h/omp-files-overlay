@@ -1,8 +1,9 @@
 import type { Dirent } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 
 import { createBrowserRootSession, type BrowserRootState } from "../src/browser-root-session.ts";
 import type { FileNode } from "../src/types.ts";
+import { runAllTimersAsync } from "./timers.ts";
 
 function directoryEntry(name: string): Dirent {
   return {
@@ -15,7 +16,6 @@ function directoryEntry(name: string): Dirent {
     isSocket: () => false,
     isSymbolicLink: () => false,
     parentPath: "",
-    path: "",
   };
 }
 
@@ -27,6 +27,11 @@ function createState(): BrowserRootState {
     scanState: { mode: "none", isScanning: false, isPartial: false, pending: 0 },
   };
 }
+
+// Test files share one process: a failed test must not leave time frozen for the ones after it.
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("browser root session", () => {
   it("discards an awaited scan after starting a new root", async () => {
@@ -49,7 +54,7 @@ describe("browser root session", () => {
     finishOldScan([directoryEntry("stale")]);
     await Promise.resolve();
     await Promise.resolve();
-    await vi.runAllTimersAsync();
+    await runAllTimersAsync();
 
     expect(session.getRootPath()).toBe("/fresh");
     expect(state.root?.path).toBe("/fresh");
@@ -78,7 +83,7 @@ describe("browser root session", () => {
     finishScan([directoryEntry("stale")]);
     await Promise.resolve();
     await Promise.resolve();
-    await vi.runAllTimersAsync();
+    await runAllTimersAsync();
 
     expect([...state.nodeByPath.keys()]).not.toContain("/old/stale");
     expect(onEvent).not.toHaveBeenCalled();
@@ -137,7 +142,7 @@ describe("browser root session", () => {
     });
 
     session.replaceRoot(root, { path: file.path, lineCount: 7 });
-    await vi.runAllTimersAsync();
+    await runAllTimersAsync();
 
     expect(state.stats.totalLines).toBe(7);
     expect(statFile).not.toHaveBeenCalled();

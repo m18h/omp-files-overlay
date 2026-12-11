@@ -1,5 +1,5 @@
-import { Key, matchesKey } from "@earendil-works/pi-tui";
-import { describe, expect, it } from "vitest";
+import { Key, matchesKey } from "../src/host.ts";
+import { describe, expect, it } from "bun:test";
 
 describe("terminal key sequences", () => {
   it.each([

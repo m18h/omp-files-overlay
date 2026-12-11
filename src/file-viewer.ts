@@ -1,5 +1,4 @@
-import { getLanguageFromPath, getMarkdownTheme, highlightCode, type Theme } from "@earendil-works/pi-coding-agent";
-import { Markdown, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { getLanguageFromPath, highlightCode, renderMarkdownRows, terminalSize, visibleWidth, wrapTextWithAnsi, type Theme } from "./host";
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 
@@ -138,7 +137,7 @@ export function loadFileContent(
   theme: Theme
 ): LoadedFileContent {
   const isMarkdown = isMarkdownPath(filePath);
-  const termWidth = width || process.stdout.columns || 80;
+  const termWidth = width || terminalSize().columns || 80;
 
   try {
     try {
@@ -199,14 +198,13 @@ export function loadFileContent(
     }
 
     if (isMarkdown && renderMarkdown) {
-      const markdown = new Markdown(raw, 0, 0, getMarkdownTheme());
-      const lines = markdown.render(wordWrap ? termWidth : 10_000).map(line => line.trimEnd());
+      const lines = renderMarkdownRows(raw, wordWrap ? termWidth : 10_000, theme).map(line => line.trimEnd());
       return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, renderedMarkdown: true };
     }
 
     const lineNumberWidth = Math.max(4, String(raw.split("\n").length).length);
     const contentWidth = Math.max(1, termWidth - lineNumberWidth - 3);
-    const highlighted = highlightCode(raw, getLanguageFromPath(filePath));
+    const highlighted = highlightCode(raw, getLanguageFromPath(filePath), theme);
     const lines: string[] = [];
     const rowGroups: number[] = [];
     for (const [group, line] of highlighted.entries()) {

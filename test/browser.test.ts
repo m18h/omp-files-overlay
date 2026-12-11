@@ -1,28 +1,26 @@
 import { execFile as execFileCallback } from "node:child_process";
+import * as fsp from "node:fs/promises";
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import { promisify } from "node:util";
 
-import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
-import { copyToClipboard, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi, type Mock } from "bun:test";
 
-vi.mock("@earendil-works/pi-coding-agent", async importOriginal => ({
-  ...await importOriginal<typeof import("@earendil-works/pi-coding-agent")>(),
-  copyToClipboard: vi.fn().mockResolvedValue(undefined),
-}));
 import { createFileBrowser } from "../src/browser.ts";
-import { createOverlayActivityPresenter } from "../src/overlay-activity.ts";
+import * as git from "../src/git.ts";
 import { getGitBranchAsync, getGitDiffStats, getGitDiffStatsAsync, getGitFileList, getGitFileListAsync, getGitStatus, getGitStatusAsync } from "../src/git.ts";
+import * as host from "../src/host.ts";
+import { CURSOR_MARKER, getAgentDir, setTerminalSizeSource, visibleWidth, type Theme } from "../src/host.ts";
 import editorExtension, { createRootAnchors, getCommandRootKey, getOverlayPathWidths, getRestoreBrowsePositionSettingsPath, hasMultipleDistinctCommandRoots, parseReadfilesPaths, readPinnedRoots, readRestoreBrowsePositionSetting, resolveReadfilesTarget, resolveRestoredPosition, sanitizeRestorePathLabel, shouldCaptureBrowsePosition, shouldRestoreBrowsePosition, writePinnedRoots } from "../src/index.ts";
+import { createOverlayActivityPresenter } from "../src/overlay-activity.ts";
+import { advanceTimersByTimeAsync, runAllTimersAsync } from "./timers.ts";
 
 const execFile = promisify(execFileCallback);
-const theme = {
-  fg: (_color: string, text: string) => text,
-  bg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-} as unknown as Theme;
+// The host's colorless theme, so highlighted and rendered rows are plain text.
+const theme = { ...PLAIN_THEME, bold: (text: string) => text } as unknown as Theme;
 
 const directories: string[] = [];
 
@@ -69,24 +67,25 @@ async function addChangedRootFile(root: string): Promise<string> {
   return fileName;
 }
 
-async function withMockedContentSearch<T>(matchesByPattern: Record<string, string>, run: (createBrowser: typeof createFileBrowser) => Promise<T>): Promise<T> {
-  vi.resetModules();
-  vi.doMock("@earendil-works/pi-coding-agent", async importOriginal => {
-    const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
-    return {
-      ...actual,
-      createGrepTool: () => ({
-        execute: (_name: string, input: { pattern: string }) => Promise.resolve({ content: [{ type: "text", text: matchesByPattern[input.pattern] ?? "" }] }),
-      }),
-    };
-  });
+/** Run `run` with content search answering each query from `matchesByQuery`: root-relative paths of the files that match. */
+async function withMockedContentSearch<T>(matchesByQuery: Record<string, string[]>, run: () => Promise<T>): Promise<T> {
+  const search = spyOn(host, "findFilesContaining").mockImplementation((root, literal) =>
+    Promise.resolve((matchesByQuery[literal] ?? []).map(path => join(root, path)))
+  );
   try {
-    const { createFileBrowser: createSearchBrowser } = await import("../src/browser.ts");
-    return await run(createSearchBrowser);
+    return await run();
   } finally {
-    vi.doUnmock("@earendil-works/pi-coding-agent");
-    vi.resetModules();
+    search.mockRestore();
   }
+}
+
+/** Fail every directory read of a path `isBlocked` accepts; the others reach the filesystem. */
+function failDirectoryReads(isBlocked: (path: string) => boolean): Mock<typeof fsp.readdir> {
+  const readDirectory = fsp.readdir;
+  return spyOn(fsp, "readdir").mockImplementation((async (path: string, options: { withFileTypes: true }) => {
+    if (isBlocked(path)) throw new Error("unavailable");
+    return readDirectory(path, options);
+  }) as typeof fsp.readdir);
 }
 
 async function waitForScanComplete(browser: { getActivityLabel(): string }): Promise<void> {
@@ -123,10 +122,17 @@ async function removeDirectoryWithRetry(directory: string): Promise<void> {
   }
 }
 
+let copyToClipboard: Mock<typeof host.copyToClipboard>;
+
+beforeEach(() => {
+  copyToClipboard = spyOn(host, "copyToClipboard").mockResolvedValue(undefined);
+});
+
 afterEach(async () => {
   await Promise.all(directories.splice(0).map(removeDirectoryWithRetry));
-  vi.mocked(copyToClipboard).mockReset();
-  vi.mocked(copyToClipboard).mockResolvedValue(undefined);
+  copyToClipboard.mockRestore();
+  // The command handler points the terminal size at its overlay's ui.
+  setTerminalSizeSource(() => ({ columns: process.stdout.columns, rows: process.stdout.rows }));
 });
 
 describe("file browser expanded changed view", () => {
@@ -151,7 +157,7 @@ describe("file browser expanded changed view", () => {
     browser.render(100);
     browser.handleInput("p");
     browser.handleInput("y");
-    await waitFor(() => vi.mocked(copyToClipboard).mock.calls.length > 0);
+    await waitFor(() => copyToClipboard.mock.calls.length > 0);
     await waitFor(() => browser.isPathCopied());
     expect(copyToClipboard).toHaveBeenCalledWith(browser.getBrowsePosition().directoryPath);
     expect(browser.isPathCopied()).toBe(true);
@@ -165,7 +171,7 @@ describe("file browser expanded changed view", () => {
     const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
     let resolveCopy!: () => void;
     const pendingCopy = new Promise<void>(resolve => { resolveCopy = resolve; });
-    vi.mocked(copyToClipboard).mockImplementationOnce(() => pendingCopy);
+    copyToClipboard.mockImplementationOnce(() => pendingCopy);
 
     try {
       browser.render(40);
@@ -188,7 +194,7 @@ describe("file browser expanded changed view", () => {
     await waitForScanComplete(browser);
     browser.render(100);
     browser.handleInput("p");
-    vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error("clipboard unavailable"));
+    copyToClipboard.mockRejectedValueOnce(new Error("clipboard unavailable"));
 
     browser.handleInput("y");
     await waitFor(() => browser.isPathCopyError());
@@ -247,12 +253,12 @@ describe("file browser expanded changed view", () => {
     const root = await createChangedRepository();
     const colors: string[] = [];
     const visualTheme = {
+      ...theme,
       fg: (color: string, text: string) => {
         colors.push(color);
         return text;
       },
       bg: (_color: string, text: string) => `<selectedBg>${text}</selectedBg>`,
-      bold: (text: string) => text,
     } as unknown as Theme;
     const browser = createFileBrowser(root, new Set(), visualTheme, () => {}, () => {}, () => {});
     await waitForScanComplete(browser);
@@ -305,7 +311,7 @@ describe("file browser expanded changed view", () => {
     browser.handleInput("/");
     browser.handleInput("\u007f");
 
-    expect(browser.render(100).join("\n")).not.toContain(CURSOR_MARKER);
+    expect(browser.render(100).join("\n")).not.toContain(`${CURSOR_MARKER}█`);
   });
 
   it("closes the browser on q or Escape", async () => {
@@ -386,7 +392,9 @@ describe("file browser expanded changed view", () => {
     await writeFile(file, "plain body\n");
     const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {}, root, file, undefined,
       [{ id: root, path: root, label: "root" }], { commandFilePath: file });
-    expect(browser.render(50).join("\n")).toContain("plain.txt 2L");
+    const title = browser.render(50)[0];
+    expect(title).toStartWith("plain.txt");
+    expect(title).toEndWith(" 2L");
     browser.handleInput("q");
     await waitFor(() => browser.getBrowsePosition().selectedFilePath === file);
   });
@@ -481,23 +489,16 @@ describe("file browser expanded changed view", () => {
     expect(browser.render(120).join("\n")).not.toContain("line 37");
   });
   it("preserves a provisional selection, expansions, and open viewer when Git publishes its tree", async () => {
-    vi.resetModules();
-    vi.doMock("../src/git.ts", async importOriginal => {
-      const actual = await importOriginal<typeof import("../src/git.ts")>();
-      return {
-        ...actual,
-        getGitFileListAsync: async (cwd: string) => {
-          const result = await actual.getGitFileListAsync(cwd);
-          await new Promise(resolve => setTimeout(resolve, 100));
-          return result;
-        },
-      };
+    const listGitFiles = git.getGitFileListAsync;
+    const delayedList = spyOn(git, "getGitFileListAsync").mockImplementation(async (cwd, signal) => {
+      const result = await listGitFiles(cwd, signal);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return result;
     });
     try {
-      const { createFileBrowser: createDelayedGitBrowser } = await import("../src/browser.ts");
       const root = await createChangedRepository();
       const selectedFile = join(root, "src", "nested", "changed.ts");
-      const browser = createDelayedGitBrowser(root, new Set(), theme, () => {}, () => {}, () => {}, root, selectedFile);
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {}, root, selectedFile);
 
       await waitFor(() => browser.getBrowsePosition().selectedFilePath === selectedFile);
       browser.handleInput("\r");
@@ -507,29 +508,19 @@ describe("file browser expanded changed view", () => {
       expect(browser.getBrowsePosition().selectedFilePath).toBe(selectedFile);
       expect(browser.render(100).join("\n")).toContain("export const value = 2");
     } finally {
-      vi.doUnmock("../src/git.ts");
-      vi.resetModules();
+      delayedList.mockRestore();
     }
   });
   it("keeps the provisional tree when the status half of the Git listing fails", async () => {
-    vi.resetModules();
-    vi.doMock("../src/git.ts", async importOriginal => {
-      const actual = await importOriginal<typeof import("../src/git.ts")>();
-      return {
-        ...actual,
-        getGitFileListAsync: async () => ({ files: [], failed: true, trackedFailed: false, statusFailed: true }),
-      };
-    });
+    const failedList = spyOn(git, "getGitFileListAsync").mockResolvedValue({ files: [], failed: true, trackedFailed: false, statusFailed: true });
     try {
-      const { createFileBrowser: createFailedStatusBrowser } = await import("../src/browser.ts");
       const root = await createChangedRepository();
-      const browser = createFailedStatusBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
 
       await waitFor(() => browser.render(100).join("\n").includes("unchanged.ts"));
       expect(browser.render(100).join("\n")).toContain("changed.ts");
     } finally {
-      vi.doUnmock("../src/git.ts");
-      vi.resetModules();
+      failedList.mockRestore();
     }
   });
 
@@ -543,15 +534,15 @@ describe("file browser expanded changed view", () => {
     expect(browser.getRestorePath()).toBe("empty");
   });
 
-  it("derives browse-position settings from Pi's configured agent directory", () => {
-    expect(getRestoreBrowsePositionSettingsPath("/custom/pi-agent")).toBe("/custom/pi-agent/settings.json");
-    expect(getRestoreBrowsePositionSettingsPath()).toBe(join(getAgentDir(), "settings.json"));
+  it("derives browse-position settings from omp's configured agent directory", () => {
+    expect(getRestoreBrowsePositionSettingsPath("/custom/omp-agent")).toBe("/custom/omp-agent/files-overlay.json");
+    expect(getRestoreBrowsePositionSettingsPath()).toBe(join(getAgentDir(), "files-overlay.json"));
   });
 
   it("reads browse-position restoration only from the explicit global opt-in", async () => {
     const settingsDirectory = await mkdtemp(join(tmpdir(), "pi-files-widget-overlay-settings-"));
     directories.push(settingsDirectory);
-    const settings = join(settingsDirectory, "settings.json");
+    const settings = join(settingsDirectory, "files-overlay.json");
     await writeFile(settings, JSON.stringify({ piFilesWidgetOverlay: { restoreBrowsePosition: true } }));
     expect(readRestoreBrowsePositionSetting(settings)).toBe(true);
     await writeFile(settings, JSON.stringify({ piFilesWidgetOverlay: { restoreBrowsePosition: "true" } }));
@@ -566,9 +557,10 @@ describe("file browser expanded changed view", () => {
     directories.push(root, sibling);
 
     expect(parseReadfilesPaths(`./src "${sibling}" ./test`)).toEqual(["./src", sibling, "./test"]);
-    expect(createRootAnchors([root, sibling], [sibling])).toEqual([
-      { id: root, path: root, label: root.split("/").at(-1) },
-      { id: sibling, path: sibling, label: sibling.split("/").at(-1), pinned: true },
+    // `pinned` is not on the declared anchor type.
+    expect(createRootAnchors([root, sibling], [sibling])).toEqual<unknown>([
+      { id: root, path: root, label: basename(root) },
+      { id: sibling, path: sibling, label: basename(sibling), pinned: true },
     ]);
   });
 
@@ -607,19 +599,27 @@ describe("file browser expanded changed view", () => {
     await mkdir(join(root, "nested"));
     const file = join(root, "file with spaces.ts");
     await writeFile(file, `${Array.from({ length: 45 }, (_, index) => `line ${index + 1}`).join("\n")}\n`);
-    let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
-    editorExtension({ registerCommand: (name: string, command: { handler: typeof handler }) => {
-      expect(name).toBe("readfiles");
-      handler = command.handler;
+    type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+    type OverlayUi = { requestRender: () => void; size: () => { columns: number; rows: number } };
+    type OverlayView = { render: (width: number) => string[]; handleInput: (key: string) => void; dispose: () => void };
+    const handlers = new Map<string, CommandHandler>();
+    editorExtension({ registerCommand: (name: string, command: { handler: CommandHandler }) => {
+      handlers.set(name, command.handler);
     }, on: () => {} } as unknown as ExtensionAPI);
+    expect([...handlers.keys()]).toEqual(["files", "readfiles"]);
+    expect(handlers.get("files")).toBe(handlers.get("readfiles")!);
+    const handler = handlers.get("readfiles");
     const notices: string[] = [];
-    const custom = vi.fn(async (factory: (tui: { requestRender: () => void }, theme: Theme, kb: unknown, done: () => void) => { render: (width: number) => string[]; handleInput: (key: string) => void }) => {
+    const custom = vi.fn(async (factory: (ui: OverlayUi, theme: Theme, kb: unknown, done: () => void) => OverlayView, options: unknown) => {
+      expect(options).toEqual({ overlay: true, fullscreen: true });
       let done!: () => void;
       let closes = 0;
       const finished = new Promise<void>(resolve => { done = () => { closes += 1; resolve(); }; });
-      const component = factory({ requestRender: () => {} }, theme, {}, done);
+      const component = factory({ requestRender: () => {}, size: () => ({ columns: 120, rows: 40 }) }, theme, {}, done);
+      expect(Object.keys(component).sort()).toEqual(["dispose", "handleInput", "render"]);
       await waitFor(() => component.render(120).join("\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes("line 37"));
       expect(component.render(120).join("\n")).toContain("file with spaces.ts");
+      expect(component.render(120)).toHaveLength(40);
       if (custom.mock.calls.length === 2) {
         expect(component.render(120).join("\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).toContain("line 40");
       }
@@ -646,7 +646,7 @@ describe("file browser expanded changed view", () => {
   it("reads and writes pinned roots without discarding settings", async () => {
     const settingsDirectory = await mkdtemp(join(tmpdir(), "pi-files-widget-overlay-settings-"));
     directories.push(settingsDirectory);
-    const settings = join(settingsDirectory, "settings.json");
+    const settings = join(settingsDirectory, "files-overlay.json");
     await writeFile(settings, JSON.stringify({ theme: "dark", piFilesWidgetOverlay: { restoreBrowsePosition: true, pinnedRoots: ["./src", "./src"] } }));
     expect(readPinnedRoots("/workspace", settings)).toEqual(["/workspace/src"]);
     writePinnedRoots(["/workspace/docs", "/workspace/docs"], settings);
@@ -823,43 +823,23 @@ describe("file browser expanded changed view", () => {
     const unsafeName = "blocked\u001b[31m-directory";
     const blocked = join(root, unsafeName);
     await mkdir(blocked);
-    vi.resetModules();
-    vi.doMock("node:fs/promises", async importOriginal => {
-      const actual = await importOriginal<typeof import("node:fs/promises")>();
-      return {
-        ...actual,
-        readdir: async (path: string, options: { withFileTypes: true }) => {
-          if (String(path).includes("blocked")) throw new Error("unavailable");
-          return actual.readdir(path, options);
-        },
-      };
-    });
+    const failedReads = failDirectoryReads(path => path.includes("blocked"));
     try {
-      const { createFileBrowser: createBrowserWithFailedScan } = await import("../src/browser.ts");
-      const browser = createBrowserWithFailedScan(root, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
       await waitFor(() => browser.render(100).join("\n").includes("blocked�[31m-directory"));
       browser.handleInput("\r");
       await waitFor(() => browser.render(100).join("\n").includes("Unable to scan"));
       expect(browser.render(100).join("\n")).not.toContain("\u001b[31m");
     } finally {
-      vi.doUnmock("node:fs/promises");
-      vi.resetModules();
+      failedReads.mockRestore();
     }
   });
 
   it("keeps the provisional tree and applies status when tracked Git listing fails", async () => {
-    vi.resetModules();
-    vi.doMock("../src/git.ts", async importOriginal => {
-      const actual = await importOriginal<typeof import("../src/git.ts")>();
-      return {
-        ...actual,
-        getGitFileListAsync: async () => ({ files: [], failed: true, trackedFailed: true, statusFailed: false }),
-      };
-    });
+    const failedList = spyOn(git, "getGitFileListAsync").mockResolvedValue({ files: [], failed: true, trackedFailed: true, statusFailed: false });
     try {
-      const { createFileBrowser: createFailedListBrowser } = await import("../src/browser.ts");
       const root = await createChangedRepository();
-      const browser = createFailedListBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
 
       await waitFor(() => {
         const rendered = browser.render(100).join("\n");
@@ -882,8 +862,7 @@ describe("file browser expanded changed view", () => {
       await waitFor(() => browser.render(200).join("\n").includes("tracked file list unavailable"));
       clock.mockRestore();
     } finally {
-      vi.doUnmock("../src/git.ts");
-      vi.resetModules();
+      failedList.mockRestore();
     }
   });
 
@@ -959,7 +938,7 @@ describe("file browser expanded changed view", () => {
 
     const rendered = browser.render(100).join("\n");
     expect(rendered).toContain("/changed");
-    expect(rendered).toContain(CURSOR_MARKER);
+    expect(rendered).toContain(`${CURSOR_MARKER}█`);
 
     browser.handleInput("/");
     const cleared = browser.render(100).join("\n");
@@ -1031,22 +1010,20 @@ describe("file browser expanded changed view", () => {
     expect(browser.render(79).some(line => line.includes("│"))).toBe(false);
   });
 
-  it("keeps expanded help within the overlay height after growing the browser", async () => {
-    const rows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-    Object.defineProperty(process.stdout, "rows", { configurable: true, value: 40 });
-    try {
-      const root = await createChangedRepository();
-      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
-      await waitForScanComplete(browser);
-      browser.render(100);
-      browser.handleInput("?");
-      for (let i = 0; i < 10; i++) browser.handleInput("=");
+  it("fills the terminal below the overlay title with and without full help", async () => {
+    setTerminalSizeSource(() => ({ columns: 100, rows: 40 }));
+    const root = await createChangedRepository();
+    const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
+    await waitForScanComplete(browser);
+    expect(browser.render(100)).toHaveLength(39);
+    expect(browser.render(60)).toHaveLength(39);
+    browser.handleInput("?");
+    expect(browser.render(100)).toHaveLength(39);
+    browser.handleInput("/");
+    expect(browser.render(100)).toHaveLength(39);
 
-      expect(browser.render(100).length).toBeLessThanOrEqual(34);
-    } finally {
-      if (rows) Object.defineProperty(process.stdout, "rows", rows);
-      else delete (process.stdout as { rows?: number }).rows;
-    }
+    setTerminalSizeSource(() => ({ columns: 100, rows: 50 }));
+    expect(browser.render(100)).toHaveLength(49);
   });
   it("shows hidden project files while keeping .git internal", async () => {
     const root = await createChangedRepository();
@@ -1229,89 +1206,62 @@ describe("file browser expanded changed view", () => {
     expect(rendered).toContain("changed.ts");
   });
   it("isolates @ search failures and clears them after success or cancellation", async () => {
-    vi.resetModules();
-    const searches: Array<{ resolve: (output: string) => void; reject: (error: unknown) => void }> = [];
-    vi.doMock("@earendil-works/pi-coding-agent", async importOriginal => {
-      const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
-      return {
-        ...actual,
-        createGrepTool: () => ({
-          execute: () => new Promise((resolve, reject) => {
-            searches.push({
-              resolve: output => resolve({ content: [{ type: "text", text: output }] }),
-              reject: error => reject(error),
-            });
-          }),
-        }),
-      };
+    const searches: Array<{ resolve: (files: string[]) => void; reject: (error: unknown) => void }> = [];
+    const search = spyOn(host, "findFilesContaining").mockImplementation(() => {
+      const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+      searches.push({ resolve, reject });
+      return promise;
     });
     try {
-      const { createFileBrowser: createSearchBrowser } = await import("../src/browser.ts");
       const root = await createChangedRepository();
-      const browser = createSearchBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
       await waitFor(() => browser.render(80).join("\n").includes("changed.ts"));
 
       vi.useFakeTimers();
       browser.handleInput("@");
       browser.handleInput("f");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       searches[0]!.reject("failed\u001b[31m");
-      await vi.runAllTimersAsync();
+      await runAllTimersAsync();
       browser.handleInput("\r");
       expect(browser.render(70).join("\n")).toContain("Content search: failed�[31m");
 
       browser.handleInput("@");
       browser.handleInput("s");
-      await vi.advanceTimersByTimeAsync(150);
-      searches[1]!.resolve("changed.ts:1: value");
-      await vi.runAllTimersAsync();
+      await advanceTimersByTimeAsync(150);
+      searches[1]!.resolve([join(root, "changed.ts")]);
+      await runAllTimersAsync();
       browser.handleInput("\r");
       expect(browser.render(70).join("\n")).not.toContain("Content search:");
 
       browser.handleInput("@");
       browser.handleInput("c");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       searches[2]!.reject(new Error("cancelled"));
       await Promise.resolve();
-      await vi.runAllTimersAsync();
+      await runAllTimersAsync();
       browser.handleInput("\u001b");
       expect(browser.render(70).join("\n")).not.toContain("Content search:");
     } finally {
       vi.useRealTimers();
-      vi.doUnmock("@earendil-works/pi-coding-agent");
-      vi.resetModules();
+      search.mockRestore();
     }
   });
 
   it("preserves scan errors beside @ failures and clears only the search error on re-root", async () => {
-    vi.resetModules();
     let rejectSearch: ((error: Error) => void) | undefined;
-    vi.doMock("node:fs/promises", async importOriginal => {
-      const actual = await importOriginal<typeof import("node:fs/promises")>();
-      return {
-        ...actual,
-        readdir: async (path: string, options: { withFileTypes: true }) => {
-          if (String(path).endsWith("/blocked")) throw new Error("unavailable");
-          return actual.readdir(path, options);
-        },
-      };
-    });
-    vi.doMock("@earendil-works/pi-coding-agent", async importOriginal => {
-      const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
-      return {
-        ...actual,
-        createGrepTool: () => ({
-          execute: () => new Promise((_resolve, reject) => { rejectSearch = reject; }),
-        }),
-      };
+    const failedReads = failDirectoryReads(path => path.endsWith("/blocked"));
+    const search = spyOn(host, "findFilesContaining").mockImplementation(() => {
+      const { promise, reject } = Promise.withResolvers<string[]>();
+      rejectSearch = reject;
+      return promise;
     });
     try {
-      const { createFileBrowser: createErrorBrowser } = await import("../src/browser.ts");
       const parent = await mkdtemp(join(tmpdir(), "pi-files-widget-overlay-errors-"));
       directories.push(parent);
       const root = join(parent, "root");
       await mkdir(join(root, "blocked"), { recursive: true });
-      const browser = createErrorBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
       await waitFor(() => browser.render(100).join("\n").includes("blocked"));
       browser.handleInput("j");
       browser.handleInput("\r");
@@ -1321,9 +1271,9 @@ describe("file browser expanded changed view", () => {
       vi.useFakeTimers();
       browser.handleInput("@");
       browser.handleInput("x");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       rejectSearch!(new Error("grep failed"));
-      await vi.runAllTimersAsync();
+      await runAllTimersAsync();
       browser.handleInput("\r");
       const withBothErrors = browser.render(70).join("\n");
       expect(withBothErrors).toContain("Unable to scan blocked");
@@ -1334,33 +1284,19 @@ describe("file browser expanded changed view", () => {
       expect(browser.render(70).join("\n")).not.toContain("Content search:");
     } finally {
       vi.useRealTimers();
-      vi.doUnmock("node:fs/promises");
-      vi.doUnmock("@earendil-works/pi-coding-agent");
-      vi.resetModules();
+      failedReads.mockRestore();
+      search.mockRestore();
     }
   });
 
   it("discards stale @ content searches after query, root, and overlay changes", async () => {
-    vi.resetModules();
-    const searches: Array<{ root: string; pattern: string; resolve: (output: string) => void; reject: (error: Error) => void }> = [];
-    vi.doMock("@earendil-works/pi-coding-agent", async importOriginal => {
-      const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
-      return {
-        ...actual,
-        createGrepTool: (root: string) => ({
-          execute: (_id: string, input: { pattern: string }) => new Promise((resolve, reject) => {
-            searches.push({
-              root,
-              pattern: input.pattern,
-              resolve: output => resolve({ content: [{ type: "text", text: output }] }),
-              reject: error => reject(error),
-            });
-          }),
-        }),
-      };
+    const searches: Array<{ root: string; pattern: string; resolve: (files: string[]) => void; reject: (error: Error) => void }> = [];
+    const search = spyOn(host, "findFilesContaining").mockImplementation((root, pattern) => {
+      const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+      searches.push({ root, pattern, resolve, reject });
+      return promise;
     });
     try {
-      const { createFileBrowser: createSearchBrowser } = await import("../src/browser.ts");
       const parent = await mkdtemp(join(tmpdir(), "pi-files-widget-overlay-search-"));
       directories.push(parent);
       const oldRoot = join(parent, "old");
@@ -1370,55 +1306,54 @@ describe("file browser expanded changed view", () => {
         writeFile(join(oldRoot, "fresh.ts"), "fresh\n"),
         writeFile(join(parent, "parent.ts"), "parent\n"),
       ]);
-      const browser = createSearchBrowser(oldRoot, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(oldRoot, new Set(), theme, () => {}, () => {}, () => {});
       await waitFor(() => browser.render(60).join("\n").includes("fresh.ts"));
 
       vi.useFakeTimers();
       browser.handleInput("@");
       browser.handleInput("o");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       expect(searches).toHaveLength(1);
       browser.handleInput("l");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       expect(searches).toHaveLength(2);
-      searches[0]!.resolve("old.ts:1: old");
-      await vi.runAllTimersAsync();
+      searches[0]!.resolve([join(oldRoot, "old.ts")]);
+      await runAllTimersAsync();
       expect(browser.render(60).join("\n")).not.toContain("old.ts");
-      searches[1]!.resolve("fresh.ts:1: fresh");
-      await vi.runAllTimersAsync();
+      searches[1]!.resolve([join(oldRoot, "fresh.ts")]);
+      await runAllTimersAsync();
       expect(browser.render(60).join("\n")).toContain("fresh.ts");
 
       browser.handleInput("d");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       expect(searches).toHaveLength(3);
       browser.handleInput("\r");
       browser.handleInput("u");
       searches[2]!.reject(new Error("stale\u001b[31m failure"));
-      await vi.runAllTimersAsync();
+      await runAllTimersAsync();
       expect(browser.getRootPath()).toBe(parent);
       expect(browser.render(60).join("\n")).not.toContain("old.ts");
 
-      const closed = createSearchBrowser(oldRoot, new Set(), theme, () => {}, () => {}, () => {});
+      const closed = createFileBrowser(oldRoot, new Set(), theme, () => {}, () => {}, () => {});
       closed.handleInput("@");
       closed.handleInput("o");
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimersByTimeAsync(150);
       const pending = searches.at(-1)!;
       closed.handleInput("\r");
       closed.handleInput("q");
-      pending.resolve("old.ts:1: old");
-      await vi.runAllTimersAsync();
+      pending.resolve([join(oldRoot, "old.ts")]);
+      await runAllTimersAsync();
       expect(closed.render(60).join("\n")).not.toContain("old.ts");
     } finally {
       vi.useRealTimers();
-      vi.doUnmock("@earendil-works/pi-coding-agent");
-      vi.resetModules();
+      search.mockRestore();
     }
   });
 
   it("filters files by content with @", async () => {
-    await withMockedContentSearch({ "value = 2": "src/nested/changed.ts:1: export const value = 2;" }, async createSearchBrowser => {
+    await withMockedContentSearch({ "value = 2": ["src/nested/changed.ts"] }, async () => {
       const root = await createChangedRepository();
-      const browser = createSearchBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), theme, () => {}, () => {}, () => {});
       await waitForScanComplete(browser);
 
       browser.handleInput("@");
@@ -1436,10 +1371,10 @@ describe("file browser expanded changed view", () => {
   });
 
   it("keeps the selected content result when confirming search", async () => {
-    await withMockedContentSearch({ true: "src/nested/unchanged.ts:1: export const stable = true;\nunchanged.ts:1: export const stable = true;" }, async createSearchBrowser => {
+    await withMockedContentSearch({ true: ["src/nested/unchanged.ts", "unchanged.ts"] }, async () => {
       const root = await createChangedRepository();
       const selectedTheme = { ...theme, bg: (_color: string, text: string) => `[selected]${text}` } as unknown as Theme;
-      const browser = createSearchBrowser(root, new Set(), selectedTheme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), selectedTheme, () => {}, () => {}, () => {});
       await waitForScanComplete(browser);
 
       browser.handleInput("@");
@@ -1457,7 +1392,7 @@ describe("file browser expanded changed view", () => {
     });
   });
   it("scopes changed navigation to confirmed filename and content search results", async () => {
-    await withMockedContentSearch({ needle: "match-one.ts:1: needle\nmatch-two.ts:1: needle" }, async createSearchBrowser => {
+    await withMockedContentSearch({ needle: ["match-one.ts", "match-two.ts"] }, async () => {
       const root = await createChangedRepository();
       const matchOne = join(root, "match-one.ts");
       const matchTwo = join(root, "match-two.ts");
@@ -1468,7 +1403,7 @@ describe("file browser expanded changed view", () => {
       await writeFile(matchOne, "export const matchOne = 'needle changed';\n");
       await writeFile(matchTwo, "export const matchTwo = 'needle changed';\n");
       const selectedTheme = { ...theme, bg: (_color: string, text: string) => `[selected]${text}` } as unknown as Theme;
-      const browser = createSearchBrowser(root, new Set(), selectedTheme, () => {}, () => {}, () => {});
+      const browser = createFileBrowser(root, new Set(), selectedTheme, () => {}, () => {}, () => {});
       await waitForChangedFiles(browser, ["match-one.ts", "match-two.ts"]);
 
       browser.handleInput("/");

@@ -1,4 +1,4 @@
-import { Key, matchesKey } from "@earendil-works/pi-tui";
+import { Key, matchesKey } from "./host";
 
 import { createTextInputBuffer } from "./input-utils";
 

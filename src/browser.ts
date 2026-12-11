@@ -1,19 +1,10 @@
-import { copyToClipboard, createGrepTool, type Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { copyToClipboard, findFilesContaining, truncateToWidth, type Theme } from "./host";
 import { statSync, type Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
-import {
-  DEFAULT_BROWSER_HEIGHT,
-  getResponsivePanelHeight,
-  OVERLAY_MAX_HEIGHT_RATIO,
-  MAX_BROWSER_HEIGHT,
-  MIN_PANEL_HEIGHT,
-  POLL_INTERVAL_MS,
-  SCAN_ACTIVITY_LABEL,
-} from "./constants";
+import { DEFAULT_BROWSER_HEIGHT, getPanelHeight, POLL_INTERVAL_MS, SCAN_ACTIVITY_LABEL } from "./constants";
 import { getGitBranchAsync, getGitDiffStatsAsync, getGitFileListAsync, getGitStatusAsync, isGitRepoAsync } from "./git";
 import { buildFileTreeFromPaths, flattenTree, getIgnoredNames, sortChildren, updateTreeStats } from "./file-tree";
 import { deriveBrowserDisplayList, deriveBrowserLocation, deriveChangedNavigationTarget, expandChangedDirectories, restoreExpandedDirectories, type BrowserLocation } from "./browser-display";
@@ -28,8 +19,8 @@ import { createViewer, type CommentPayload, type ViewerAction } from "./viewer";
 
 const MIN_PREVIEW_WIDTH = 80;
 const CONTENT_SEARCH_DEBOUNCE_MS = 150;
-const COMPACT_BROWSER_CHROME_ROWS = 9;
-const FULL_BROWSER_CHROME_ROWS = 11;
+const COMPACT_BROWSER_CHROME_ROWS = 6;
+const FULL_BROWSER_CHROME_ROWS = 8;
 
 export interface BrowserController {
   getRootPath(): string;
@@ -191,7 +182,7 @@ export function createFileBrowser(
     focusFirstChildOf: null,
     errorMessage: null,
     contentSearchError: null,
-    browserHeight: getResponsivePanelHeight(DEFAULT_BROWSER_HEIGHT, MAX_BROWSER_HEIGHT, COMPACT_BROWSER_CHROME_ROWS),
+    browserHeight: getPanelHeight(DEFAULT_BROWSER_HEIGHT, COMPACT_BROWSER_CHROME_ROWS),
     lastPollTime: Date.now(),
   };
 
@@ -229,7 +220,6 @@ export function createFileBrowser(
   let noticeMessage: string | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let errorTimer: ReturnType<typeof setTimeout> | null = null;
-  const grepTools = new Map<string, ReturnType<typeof createGrepTool>>();
   const normalizeGitPath = (path: string): string => path.split(sep).join("/");
 
   function clearContentSearch(): void {
@@ -260,21 +250,10 @@ export function createFileBrowser(
     const root = rootPath;
     const controller = new AbortController();
     contentSearchAbort = controller;
-    let grep = grepTools.get(root);
-    if (!grep) {
-      grep = createGrepTool(root);
-      grepTools.set(root, grep);
-    }
-    void grep.execute("readfiles-content-search", { pattern: searchQuery, path: ".", literal: true, context: 0, limit: 200 }, controller.signal, () => {})
-      .then(result => {
+    void findFilesContaining(root, searchQuery, 200, controller.signal)
+      .then(files => {
         if (generation !== contentSearchGeneration || root !== rootPath) return;
-        const matches = new Set<string>();
-        const output = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
-        for (const line of output.split("\n")) {
-          const match = line.match(/^(.*):(\d+): /);
-          if (match) matches.add(resolve(root, match[1]));
-        }
-        browser.contentMatches = matches;
+        browser.contentMatches = new Set(files);
         browser.contentSearchError = null;
         browser.selectedIndex = Math.min(browser.selectedIndex, Math.max(0, getDisplayList().length - 1));
       })
@@ -822,18 +801,9 @@ export function createFileBrowser(
   function handleNormalBrowserCommand(command: BrowserInputCommand, displayList: FlatNode[], maxIndex: number): void {
     const selected = displayList[browser.selectedIndex]?.node;
     switch (command.type) {
-      case "toggle-help": {
+      case "toggle-help":
         showFullHelp = !showFullHelp;
-        const maximumHeight = getResponsivePanelHeight(
-          MAX_BROWSER_HEIGHT,
-          MAX_BROWSER_HEIGHT,
-          showFullHelp ? FULL_BROWSER_CHROME_ROWS : COMPACT_BROWSER_CHROME_ROWS,
-          process.stdout.rows,
-          OVERLAY_MAX_HEIGHT_RATIO
-        );
-        browser.browserHeight = Math.min(browser.browserHeight, maximumHeight);
         return;
-      }
       case "toggle-preview":
         if (lastRenderWidth >= MIN_PREVIEW_WIDTH) previewEnabled = !previewEnabled;
         return;
@@ -910,20 +880,6 @@ export function createFileBrowser(
         return;
       case "page":
         browser.selectedIndex = Math.max(0, Math.min(maxIndex, browser.selectedIndex + command.direction * browser.browserHeight));
-        return;
-      case "resize":
-        if (command.direction === -1) {
-          browser.browserHeight = Math.max(MIN_PANEL_HEIGHT, browser.browserHeight - 5);
-        } else {
-          const maximumHeight = getResponsivePanelHeight(
-            MAX_BROWSER_HEIGHT,
-            MAX_BROWSER_HEIGHT,
-            showFullHelp ? FULL_BROWSER_CHROME_ROWS : COMPACT_BROWSER_CHROME_ROWS,
-            process.stdout.rows,
-            OVERLAY_MAX_HEIGHT_RATIO
-          );
-          browser.browserHeight = Math.min(maximumHeight, browser.browserHeight + 5);
-        }
         return;
       case "toggle-expanded-changes":
         toggleExpandedChangedView();
@@ -1073,6 +1029,8 @@ export function createFileBrowser(
       if (viewer.isOpen()) {
         return viewer.render(width);
       }
+      const chromeRows = !query.snapshot().active && showFullHelp ? FULL_BROWSER_CHROME_ROWS : COMPACT_BROWSER_CHROME_ROWS;
+      browser.browserHeight = getPanelHeight(DEFAULT_BROWSER_HEIGHT, chromeRows);
       return renderBrowserWithPreview(width);
     },
 

@@ -1,24 +1,25 @@
 /**
- * Pi Editor Extension
+ * Files overlay for omp
  *
  * Provides an in-terminal file browser and viewer.
- * Use /readfiles to open the file browser, navigate with j/k, Enter to view.
+ * Use /files (or /readfiles) to open the file browser, navigate with j/k, Enter to view.
  */
 
-import { getAgentDir, isEditToolResult, isWriteToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { getAgentDir, setTerminalSizeSource, truncateToWidth, visibleWidth } from "./host";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
-import { OVERLAY_MAX_HEIGHT, POLL_INTERVAL_MS } from "./constants";
+import { POLL_INTERVAL_MS } from "./constants";
 import { formatCommentMessage } from "./comment";
-import { getObservedToolActivityPath } from "./activity";
+import { getObservedToolActivityPaths } from "./activity";
 import { createOverlayActivityPresenter, type OverlayActivityPresenter } from "./overlay-activity";
 import { sanitizeTerminalLabel } from "./utils";
 
+/** The extension's own settings file: omp keeps its settings in `config.yml`, which extensions do not write. */
 export function getRestoreBrowsePositionSettingsPath(agentDirectory = getAgentDir()): string {
-  return join(agentDirectory, "settings.json");
+  return join(agentDirectory, "files-overlay.json");
 }
 
 /** Read-only opt-in: malformed, absent, or non-boolean settings stay disabled. */
@@ -209,7 +210,7 @@ export default function editorExtension(pi: ExtensionAPI): void {
   const agentModifiedFiles = new Set<string>();
   const restoreBrowsePosition = readRestoreBrowsePositionSetting();
   const browsePositions = new Map<string, BrowsePosition>();
-  pi.registerCommand("readfiles", {
+  const command: Parameters<ExtensionAPI["registerCommand"]>[1] = {
     description: "Open file browser at a directory or one selected file (optional :line or :start-end), with multiple directory roots supported",
     handler: async (args, ctx) => {
       const cwd = ctx.cwd;
@@ -247,20 +248,28 @@ export default function editorExtension(pi: ExtensionAPI): void {
       const initialSelectedPath = primary.selectedFilePath ?? (restored?.restored ? restored.selectedFilePath : undefined);
       const { createFileBrowser } = await import("./browser");
 
-      await ctx.ui.custom<void>((tui, theme, _kb, done) => {
+      await ctx.ui.custom<void>((ui, theme, _kb, done) => {
         let pollInterval: ReturnType<typeof setInterval> | null = null;
         let captureBrowsePosition: (() => void) | null = null;
         let activityPresenter: OverlayActivityPresenter | null = null;
+        let released = false;
 
-        const cleanup = () => {
+        // Runs once, whether the browser closes itself or the host drops the view.
+        const release = () => {
+          if (released) return;
+          released = true;
           if (pollInterval) {
             clearInterval(pollInterval);
             pollInterval = null;
           }
           activityPresenter?.dispose();
           if (restoreBrowsePosition) captureBrowsePosition?.();
+        };
+        const cleanup = () => {
+          release();
           done();
         };
+        setTerminalSizeSource(() => ui.size());
 
         const requestComment = (payload: { relPath: string; lineRange: string; ext: string; selectedText: string }, comment: string) => {
           const message = formatCommentMessage(payload, comment);
@@ -273,7 +282,7 @@ export default function editorExtension(pi: ExtensionAPI): void {
           }
         };
 
-        const requestRender = () => tui.requestRender();
+        const requestRender = () => ui.requestRender();
         activityPresenter = createOverlayActivityPresenter(requestRender);
         const browser = createFileBrowser(
           initialRootPath,
@@ -311,16 +320,7 @@ export default function editorExtension(pi: ExtensionAPI): void {
         }, POLL_INTERVAL_MS);
 
         const renderOverlay = (width: number): string[] => {
-          // Keep the browser usable on narrow terminals: a percentage width is
-          // clamped by Pi to the viewport, while the component truncates safely.
-          if (width < 3) return browser.render(width);
-
-          const innerWidth = width - 2;
-          const padLine = (line: string) => {
-            const truncated = truncateToWidth(line, innerWidth, "", true);
-            return truncated + " ".repeat(Math.max(0, innerWidth - visibleWidth(truncated)));
-          };
-          const border = (character: string) => theme.fg("border", character);
+          // One title row above the browser or viewer, which draw to the screen's edges.
           const activity = activityPresenter?.present(browser.getActivityLabel(), browser.getBrowsePosition().rootPath) ?? browser.getActivityLabel();
           const copyHint = browser.isPathCopied() ? " Path copied" : browser.isPathCopyError() ? " Unable to copy path" : "";
           const restoredPath = browser.getRestorePath();
@@ -331,51 +331,35 @@ export default function editorExtension(pi: ExtensionAPI): void {
           const prefix = theme.fg("accent", theme.bold(" Files ")) + theme.fg("dim", `—${anchorBadge} `);
           const safeRootPath = sanitizeRestorePathLabel(browser.getRootPath());
           const safeRestoredPath = restoredPath ? sanitizeRestorePathLabel(restoredPath) : null;
-          const { availableWidth, rootWidth } = getOverlayPathWidths(innerWidth, visibleWidth(prefix), `${activity}${copyHint}`, !!safeRestoredPath);
+          const { availableWidth, rootWidth } = getOverlayPathWidths(width, visibleWidth(prefix), `${activity}${copyHint}`, !!safeRestoredPath);
           const root = truncatePathTail(safeRootPath, rootWidth);
           const restoredPrefix = " ↳ restored: ";
           const restored = safeRestoredPath
             ? theme.fg("dim", `${restoredPrefix}${truncatePathTail(safeRestoredPath, Math.max(0, availableWidth - visibleWidth(root) - visibleWidth(restoredPrefix)))}`)
             : "";
           const copyTone = browser.isPathCopyError() ? "error" : "dim";
-          const header = padLine(prefix + theme.fg("text", root) + restored + (activity ? theme.fg("dim", ` ${activity}`) : "") + (copyHint ? theme.fg(copyTone, copyHint) : "") + " ");
+          const title = prefix + theme.fg("text", root) + restored + (activity ? theme.fg("dim", ` ${activity}`) : "") + (copyHint ? theme.fg(copyTone, copyHint) : "");
 
-          return [
-            border(`┌${"─".repeat(innerWidth)}┐`),
-            border("│") + header + border("│"),
-            border(`├${"─".repeat(innerWidth)}┤`),
-            ...browser.render(innerWidth).map(line => border("│") + padLine(line) + border("│")),
-            border(`└${"─".repeat(innerWidth)}┘`),
-          ];
+          return [truncateToWidth(title, width, "", true), ...browser.render(width)];
         };
 
         return {
           render: renderOverlay,
-          handleInput: (data) => {
+          handleInput: (data: string) => {
             browser.handleInput(data);
             requestRender();
           },
-          invalidate: () => browser.invalidate(),
+          dispose: release,
         };
-      }, {
-        overlay: true,
-        overlayOptions: {
-          anchor: "center",
-          width: "95%",
-          maxHeight: OVERLAY_MAX_HEIGHT,
-          margin: 1,
-        },
-      });
+      }, { overlay: true, fullscreen: true });
     },
-  });
+  };
+  pi.registerCommand("files", command);
+  pi.registerCommand("readfiles", command);
 
   pi.on("tool_result", async (event, ctx) => {
-    const filePath = isWriteToolResult(event)
-      ? getObservedToolActivityPath("write", event.input, ctx.cwd)
-      : isEditToolResult(event)
-        ? getObservedToolActivityPath("edit", event.input, ctx.cwd)
-        : undefined;
-    if (filePath) agentModifiedFiles.add(filePath);
+    if (event.isError) return;
+    for (const filePath of getObservedToolActivityPaths(event.toolName, event.input, ctx.cwd)) agentModifiedFiles.add(filePath);
   });
 
   pi.on("session_start", async () => {

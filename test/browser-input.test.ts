@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 
 import { classifyBrowserInput } from "../src/browser-input.ts";
 import { createBrowserQuery } from "../src/browser-query.ts";

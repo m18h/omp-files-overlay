@@ -1,4 +1,4 @@
-import { Key, matchesKey } from "@earendil-works/pi-tui";
+import { Key, matchesKey } from "./host";
 
 export type ViewerInputMode = "normal" | "select" | "search" | "comment";
 
@@ -24,7 +24,6 @@ export type ViewerInputCommand =
   | { type: "page"; direction: 1 | -1 }
   | { type: "top" }
   | { type: "bottom-or-line" }
-  | { type: "resize"; direction: 1 | -1 }
   | { type: "copy-path" }
   | { type: "toggle-wrap" }
   | { type: "toggle-diff" }
@@ -69,8 +68,6 @@ function classifyNavigationInput(data: string, lineJump: boolean): ViewerInputCo
   if (matchesKey(data, Key.pageUp) || matchesKey(data, "ctrl+u")) return { type: "page", direction: -1 };
   if (matchesKey(data, "g")) return { type: "top" };
   if (lineJump) return { type: "bottom-or-line" };
-  if (matchesKey(data, "+") || matchesKey(data, "=")) return { type: "resize", direction: 1 };
-  if (matchesKey(data, "-") || matchesKey(data, "_")) return { type: "resize", direction: -1 };
   return null;
 }
 

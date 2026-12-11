@@ -1,16 +1,8 @@
-import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { copyToClipboard, CURSOR_MARKER, terminalSize, truncateToWidth, visibleWidth, type Theme } from "./host";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, relative, sep } from "node:path";
 
-import {
-  DEFAULT_VIEWER_HEIGHT,
-  getResponsivePanelHeight,
-  OVERLAY_MAX_HEIGHT_RATIO,
-  MAX_VIEWER_HEIGHT,
-  MIN_PANEL_HEIGHT,
-  SEARCH_SCROLL_OFFSET,
-} from "./constants";
+import { DEFAULT_VIEWER_HEIGHT, getPanelHeight, SEARCH_SCROLL_OFFSET } from "./constants";
 import { loadFileContent, type RenderedLines } from "./file-viewer";
 import type { FileNode } from "./types";
 import { isIgnoredStatus, isImagePath, isMarkdownPath, isUntrackedStatus, sanitizeTerminalLabel } from "./utils";
@@ -18,6 +10,9 @@ import { createViewerCommentEditor, type CommentScope } from "./viewer-comment-e
 import { classifyViewerInput, type ViewerInputCommand } from "./viewer-input";
 import { createViewerSearch } from "./viewer-search";
 import { createViewerViewport } from "./viewer-viewport";
+
+/** Rows around the viewer's lines, footer excluded: the overlay title, the file title and two dividers. */
+const VIEWER_CHROME_ROWS = 4;
 
 export interface CommentPayload {
   relPath: string;
@@ -83,7 +78,7 @@ export function createViewer(
   let copyGeneration = 0;
   const search = createViewerSearch();
   const commentEditor = createViewerCommentEditor();
-  const viewport = createViewerViewport(getResponsivePanelHeight(DEFAULT_VIEWER_HEIGHT, MAX_VIEWER_HEIGHT, 8));
+  const viewport = createViewerViewport(getPanelHeight(DEFAULT_VIEWER_HEIGHT, VIEWER_CHROME_ROWS + 1));
 
   const state: ViewerState = {
     file: null,
@@ -115,7 +110,7 @@ export function createViewer(
     if (!isRenderedMarkdownMode()) return false;
     state.renderMarkdown = false;
     viewport.reset();
-    const width = state.lastRenderWidth || process.stdout.columns || 80;
+    const width = state.lastRenderWidth || terminalSize().columns || 80;
     reloadContent(width);
     return true;
   }
@@ -429,7 +424,7 @@ export function createViewer(
       helpLines = state.showFullHelp
         ? [
             `j/k/↑/↓: move  PgUp/PgDn/Ctrl-U/Ctrl-D: page  g/G: line${wrapHelp}  y: copy path`,
-            `v: select${diffHelp}${markdownHelp}  []: change  +/-: height  ?: hide  q/Esc/←: back`,
+            `v: select${diffHelp}${markdownHelp}  []: change  ?: hide  q/Esc/←: back`,
           ]
         : [`/: search  n/N: match  v: select${markdownHelp}${diffHelp}  y: copy path  ?: help  q: back`];
     }
@@ -538,6 +533,10 @@ export function createViewer(
       if (state.lastRenderWidth !== width || state.renderedLines.lines.length === 0 || (shouldAutoRefresh && hasFileChangedOnDisk())) {
         reloadContent(width);
       }
+      // The footer grows with the full help and the comment editor; the lines give way to it.
+      const footer = renderFooter(width);
+      const panelHeight = getPanelHeight(DEFAULT_VIEWER_HEIGHT, VIEWER_CHROME_ROWS + footer.length);
+      if (viewport.snapshot().height !== panelHeight) viewport.resize(panelHeight);
       if (pendingSourceLine !== undefined) {
         if (pendingSourceEndLine !== undefined) viewport.revealRangeStart(pendingSourceLine);
         else viewport.navigate({ type: "line", lineNumber: pendingSourceLine }, false);
@@ -570,7 +569,7 @@ export function createViewer(
       }
 
       lines.push(theme.fg("borderMuted", "─".repeat(width)));
-      lines.push(...renderFooter(width));
+      lines.push(...footer);
 
       return lines;
     },
@@ -610,18 +609,9 @@ export function createViewer(
           else revealSearchLine(result.line);
           break;
         }
-        case "toggle-help": {
+        case "toggle-help":
           state.showFullHelp = !state.showFullHelp;
-          const maximumHeight = getResponsivePanelHeight(
-            MAX_VIEWER_HEIGHT,
-            MAX_VIEWER_HEIGHT,
-            state.showFullHelp ? 9 : 8,
-            process.stdout.rows,
-            OVERLAY_MAX_HEIGHT_RATIO
-          );
-          viewport.resize(Math.min(viewport.snapshot().height, maximumHeight));
           break;
-        }
         case "close":
           return { type: "close" };
         case "back":
@@ -649,22 +639,6 @@ export function createViewer(
             viewport.navigate({ type: "bottom" }, state.mode === "select");
           }
           break;
-        case "resize": {
-          const currentHeight = viewport.snapshot().height;
-          if (command.direction < 0) {
-            viewport.resize(Math.max(MIN_PANEL_HEIGHT, currentHeight - 5));
-          } else {
-            const maximumHeight = getResponsivePanelHeight(
-              MAX_VIEWER_HEIGHT,
-              MAX_VIEWER_HEIGHT,
-              state.showFullHelp ? 9 : 8,
-              process.stdout.rows,
-              OVERLAY_MAX_HEIGHT_RATIO
-            );
-            viewport.resize(Math.min(maximumHeight, currentHeight + 5));
-          }
-          break;
-        }
         case "copy-path":
           copyPath();
           break;

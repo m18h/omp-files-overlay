@@ -1,5 +1,4 @@
-import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth, type Theme } from "./host";
 
 import type { BrowserQuerySnapshot } from "./browser-query";
 import type { FileNode, FlatNode } from "./types";
@@ -122,7 +121,7 @@ export function renderBrowserTree(model: BrowserRenderModel, width: number, them
   const fullHelp = [
     theme.fg("dim", "j/k/↑/↓: move  Enter: open  h/l←→: folder  PgUp/PgDn: page  c: changed only"),
     theme.fg("dim", "C: expand changes  []: change  /:@ search  y: copy path  p: preview  u: parent"),
-    theme.fg("dim", ".: root  *: pin  q/Esc: close  ?: hide  +/-: height" + rootsHelp) + changedIndicator,
+    theme.fg("dim", ".: root  *: pin  q/Esc: close  ?: hide" + rootsHelp) + changedIndicator,
   ];
   if (!model.query.active && model.showFullHelp) lines.push(...fullHelp.map(line => truncateToWidth(line, width)));
   else lines.push(truncateToWidth(help, width));

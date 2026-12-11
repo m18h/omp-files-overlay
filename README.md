@@ -1,10 +1,10 @@
-# pi-files-widget-overlay
+# omp-files-overlay
 
-An in-terminal floating file browser, file viewer, and Git diff overlay for Pi.
+An in-terminal file browser, file viewer, and Git diff overlay for [omp](https://omp.sh) (oh-my-pi).
 
 ## Origin
 
-This is an overlay-focused fork of [tmustier/pi-extensions — files-widget](https://github.com/tmustier/pi-extensions/tree/main/files-widget).
+This is a port of [tallshort/pi-files-widget-overlay](https://github.com/tallshort/pi-files-widget-overlay) to omp, itself an overlay-focused fork of [tmustier/pi-extensions — files-widget](https://github.com/tmustier/pi-extensions/tree/main/files-widget). omp replaced Pi's pi-tui component API, so the upstream extension does not load there; `src/host.ts` holds everything that differs.
 
 ## Screenshots
 
@@ -14,30 +14,26 @@ This is an overlay-focused fork of [tmustier/pi-extensions — files-widget](htt
 
 ## Install
 
-Install from npm with Pi's package manager:
+Clone the repository into omp's user extensions directory; omp loads the `omp.extensions` entry of its `package.json` at startup:
 
 ```bash
-pi install npm:pi-files-widget-overlay
+git clone https://github.com/m18h/omp-files-overlay ~/.omp/agent/extensions/files-overlay
 ```
 
-For local development, add the repository directory to Pi's global settings file (`$PI_CODING_AGENT_DIR/settings.json`, defaulting to `~/.pi/agent/settings.json`):
+Restart omp (`/restart` in a running session) to load it.
 
-```json
-{
-  "extensions": [
-    "~/pi-files-widget-overlay"
-  ]
-}
-```
+To try it without installing, pass the entry file: `omp -e /path/to/omp-files-overlay/src/index.ts`.
 
 ## Dependencies
 
-- Pi `>=0.84.4`
+- omp `>=19.4.9`
 - `git` for Git status and diff mode when available
 
-The extension has no `bat`, `glow`, or `delta` runtime dependency. It uses Pi's theme-aware syntax highlighter and Markdown renderer.
+The extension has no `bat`, `glow`, or `delta` runtime dependency. It uses omp's theme-aware syntax highlighter, Markdown renderer, and native content search.
 
 ## Commands
+
+`/files` and `/readfiles` are the same command.
 
 | Command | Description |
 | --- | --- |
@@ -45,12 +41,19 @@ The extension has no `bat`, `glow`, or `delta` runtime dependency. It uses Pi's 
 | `/readfiles <path...>` | Open the browser with one or more absolute, relative, or `~`-prefixed directories. Quote paths containing spaces. |
 | `/readfiles <file-path>[:line]` or `/readfiles <file-path>:<start>-<end>` | Open one file directly in the viewer at a line, or show both range endpoints when they fit; `q` returns to its parent browser with the file selected. Only one file is accepted. |
 
-For development:
+For development, link an omp source checkout so the host packages resolve, then run the checks:
 
 ```bash
-npm install
-npm test
-npm run typecheck
+OMP=/path/to/oh-my-pi
+mkdir -p node_modules/@oh-my-pi node_modules/@types
+ln -sfn $OMP/packages/coding-agent node_modules/@oh-my-pi/pi-coding-agent
+ln -sfn $OMP/packages/tui node_modules/@oh-my-pi/pi-tui
+ln -sfn $OMP/packages/natives node_modules/@oh-my-pi/pi-natives
+ln -sfn $OMP/packages/utils node_modules/@oh-my-pi/pi-utils
+ln -sfn $OMP/node_modules/@types/bun node_modules/@types/bun
+ln -sfn $OMP/types/assets node_modules/@types/assets
+bun test
+bun run typecheck
 ```
 
 ## Browser keybindings
@@ -72,7 +75,6 @@ npm run typecheck
 | `@` | Search literal file content asynchronously. |
 | `u` | Re-root at the parent directory. |
 | `.` | Return to the command's starting directory. |
-| `+` / `=` and `-` / `_` | Increase/decrease panel height. |
 | `?` | Show/hide the complete browser help. |
 | `q` / `Esc` | Close the overlay. |
 
@@ -95,7 +97,6 @@ While either search is active, type to search and use `↑` / `↓` to move. `En
 | `c` | Comment on selected lines. |
 | `C` | Comment on the whole file while selecting. |
 | `[` / `]` | Previous/next changed file. |
-| `+` / `=` and `-` / `_` | Increase/decrease panel height. |
 | `?` | Show/hide the complete viewer help. |
 | `q`, `Esc`, or `←` | Return to the browser when not searching, selecting, or editing a comment. |
 
@@ -105,7 +106,7 @@ In selection mode, `j` / `k` or `↑` / `↓`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl
 
 ## Configuration
 
-Browse-position restoration is disabled by default. To restore the last selected file or browser directory for each single-root `/readfiles` command root in the same Pi session, add this namespace to Pi's global settings file (`$PI_CODING_AGENT_DIR/settings.json`, defaulting to `~/.pi/agent/settings.json`):
+Browse-position restoration is disabled by default. To restore the last selected file or browser directory for each single-root `/readfiles` command root in the same omp session, create the extension's settings file, `files-overlay.json` in omp's agent directory (`~/.omp/agent/files-overlay.json` by default):
 
 ```json
 {
@@ -115,7 +116,7 @@ Browse-position restoration is disabled by default. To restore the last selected
 }
 ```
 
-The extension reads `restoreBrowsePosition` but never writes it. Pinning or unpinning with `*` updates only `piFilesWidgetOverlay.pinnedRoots`, preserving other settings fields. Each single-root command root keeps an independent memory-only browsing position: `/readfiles` and equivalent resolved paths restore their own last position. An explicit single `/readfiles <path>` starts at that path. Accessible pinned roots are appended to every command's root list after explicit paths (with normalized-path de-duplication), while multi-root state is never saved on close. Equivalent path spellings share a normalized absolute-path record.
+The extension reads `restoreBrowsePosition` but never writes it. Pinning or unpinning with `*` updates only `piFilesWidgetOverlay.pinnedRoots`, preserving other fields of the file. Each single-root command root keeps an independent memory-only browsing position: `/readfiles` and equivalent resolved paths restore their own last position. An explicit single `/readfiles <path>` starts at that path. Accessible pinned roots are appended to every command's root list after explicit paths (with normalized-path de-duplication), while multi-root state is never saved on close. Equivalent path spellings share a normalized absolute-path record.
 
 ### Multi-root commands
 
@@ -128,7 +129,7 @@ Pass roots directly to the command, separated by whitespace; quote paths contain
 The first path must be accessible and is the initial root. Press `Tab` or `Shift-Tab` to switch roots. Selecting an inaccessible secondary path reports it as unavailable. Multi-root root selection and locations exist only while the Overlay is open; a valid existing browse record for the first root may initialize that root, but multi-root state is never saved on close.
 ## Notes and edge cases
 
-- The overlay is centered at 95% of terminal width with a one-cell margin. Its maximum height is 95% of the terminal; panels start at 85% and `+` / `-` adjust within that limit.
+- The overlay is fullscreen and borderless: it takes over the terminal on the alternate screen and follows terminal resizes; closing it returns to the transcript.
 - Wide terminals use a read-only 3:7 tree/preview split. The preview follows the selected item; `g` / `G`, `<count>G`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, and `w` control it without enabling edits. For nested files, preview and full-viewer titles append the current-root-relative path in parentheses after the filename, distinguishing same-named search results. When space is tight, the title shows the directory with `/…` to indicate the omitted filename.
 - Hidden project files such as `.pi/` and `.github/` remain visible. `.git/` and common dependency/build caches remain hidden.
 - Directory symlinks show `↗` and can be expanded. Untracked files show `[UNTRACKED]` and open in normal view.

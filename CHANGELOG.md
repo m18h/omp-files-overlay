@@ -4,6 +4,15 @@ All notable changes to this extension will be documented in this file.
 
 ## Unreleased
 
+### Changed
+- Ported to omp (oh-my-pi) `>=19.4.9`: the overlay opens with `/files` or `/readfiles`, is fullscreen without a border and follows terminal resizes, and keeps its settings in `files-overlay.json` in the omp agent directory.
+- `@` content search uses omp's native search and lists up to 200 matching files.
+- Agent-modified markers follow omp's `write` and multi-file `edit` tool calls.
+
+### Removed
+- The Pi package manifest, npm publishing files, and the benchmark harness.
+- `+` / `-` panel resizing: the fullscreen overlay always fills the terminal.
+
 ## [0.9.0] - 2026-10-11
 
 ### Added

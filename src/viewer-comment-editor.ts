@@ -1,5 +1,4 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Key, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Key, matchesKey, truncateToWidth, wrapTextWithAnsi, type Theme } from "./host";
 
 import { createTextInputBuffer } from "./input-utils";
 

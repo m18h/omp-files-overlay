@@ -1,26 +1,25 @@
+import * as childProcess from "node:child_process";
 import { execFile as execFileCallback } from "node:child_process";
+import * as fs from "node:fs";
 import { mkdtemp, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
-import { CURSOR_MARKER } from "@earendil-works/pi-tui";
-import { copyToClipboard, initTheme, type Theme } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi, type Mock } from "bun:test";
 
-vi.mock("@earendil-works/pi-coding-agent", async importOriginal => ({
-  ...await importOriginal<typeof import("@earendil-works/pi-coding-agent")>(),
-  copyToClipboard: vi.fn().mockResolvedValue(undefined),
-}));
-
-import { getResponsivePanelHeight, OVERLAY_MAX_HEIGHT_RATIO } from "../src/constants.ts";
 import { formatCommentMessage } from "../src/comment.ts";
+import { getPanelHeight } from "../src/constants.ts";
 import { loadFileContent } from "../src/file-viewer.ts";
+import * as host from "../src/host.ts";
+import { CURSOR_MARKER, type Theme } from "../src/host.ts";
 import { createViewer, type CommentPayload } from "../src/viewer.ts";
 const execFile = promisify(execFileCallback);
 
+// The host's colorless theme, so highlighted and rendered rows are plain text; backgrounds stay visible as tags.
 const theme = {
-  fg: (_color: string, text: string) => text,
+  ...PLAIN_THEME,
   bg: (color: string, text: string) => `<${color}>${text}</${color}>`,
   bold: (text: string) => text,
 } as unknown as Theme;
@@ -56,7 +55,15 @@ async function createChangedFile(
   return { root, filePath };
 }
 
+let copyToClipboard: Mock<typeof host.copyToClipboard>;
+
+beforeEach(() => {
+  copyToClipboard = spyOn(host, "copyToClipboard").mockResolvedValue(undefined);
+});
+
 afterEach(async () => {
+  vi.useRealTimers();
+  copyToClipboard.mockRestore();
   await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
 });
 
@@ -77,7 +84,7 @@ describe("file viewer word wrapping", () => {
   it("shows a copy failure in the viewer title", async () => {
     vi.useFakeTimers();
     const filePath = await createSourceFile();
-    vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error("clipboard unavailable"));
+    copyToClipboard.mockRejectedValueOnce(new Error("clipboard unavailable"));
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
     viewer.setFile({ name: "wrapped.ts", path: filePath, isDirectory: false });
 
@@ -94,7 +101,7 @@ describe("file viewer word wrapping", () => {
     const filePath = await createSourceFile();
     let resolveFirstCopy!: () => void;
     const firstCopy = new Promise<void>(resolve => { resolveFirstCopy = resolve; });
-    vi.mocked(copyToClipboard).mockImplementationOnce(() => firstCopy).mockRejectedValueOnce(new Error("clipboard unavailable"));
+    copyToClipboard.mockImplementationOnce(() => firstCopy).mockRejectedValueOnce(new Error("clipboard unavailable"));
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
     viewer.setFile({ name: "wrapped.ts", path: filePath, isDirectory: false });
 
@@ -209,11 +216,11 @@ describe("file viewer word wrapping", () => {
     expect(searched).toContain("(docs/…)");
   });
 
-  it("derives initial and maximum panel heights from terminal rows", () => {
-    expect(getResponsivePanelHeight(28, 40, 9, 24)).toBe(11);
-    expect(getResponsivePanelHeight(29, 50, 8, 60)).toBe(43);
-    expect(getResponsivePanelHeight(50, 50, 8, 24, OVERLAY_MAX_HEIGHT_RATIO)).toBe(14);
-    expect(getResponsivePanelHeight(28, 40, 9, 0)).toBe(28);
+  it("derives panel heights that fill the terminal", () => {
+    expect(getPanelHeight(28, 9, 24)).toBe(15);
+    expect(getPanelHeight(29, 8, 60)).toBe(52);
+    expect(getPanelHeight(28, 9, 10)).toBe(5);
+    expect(getPanelHeight(28, 9, 0)).toBe(28);
   });
   it("keeps confirmed searches available to n and N", async () => {
     const filePath = await createSourceFile("needle one\nother\nneedle two\n", "search.ts");
@@ -222,7 +229,7 @@ describe("file viewer word wrapping", () => {
 
     viewer.handleInput("/");
     viewer.handleInput("needle");
-    expect(viewer.render(80)[0]).toContain(CURSOR_MARKER);
+    expect(viewer.render(80)[0]).toContain(`${CURSOR_MARKER}█`);
     viewer.handleInput("\r");
     expect(viewer.render(80)[0]).toContain("/needle  (Esc clears) [1/2]");
     viewer.handleInput("n");
@@ -253,7 +260,7 @@ describe("file viewer word wrapping", () => {
     viewer.handleInput("\u001b");
     viewer.handleInput("/");
     viewer.handleInput("\u007f");
-    expect(viewer.render(80)[0]).not.toContain(CURSOR_MARKER);
+    expect(viewer.render(80)[0]).not.toContain(`${CURSOR_MARKER}█`);
 
     viewer.handleInput("/");
     viewer.handleInput("missing");
@@ -264,21 +271,26 @@ describe("file viewer word wrapping", () => {
     expect(viewer.handleInput("\u001b")).toEqual({ type: "close" });
   });
 
-  it("keeps expanded help within the overlay height after growing the viewer", async () => {
-    const rows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-    Object.defineProperty(process.stdout, "rows", { configurable: true, value: 40 });
+  it("fills the terminal below the overlay title with full help and the comment editor open", async () => {
+    host.setTerminalSizeSource(() => ({ columns: 100, rows: 40 }));
     try {
       const filePath = await createSourceFile();
       const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
       viewer.setFile({ name: "height.ts", path: filePath, isDirectory: false });
-      viewer.render(100);
+      expect(viewer.render(100)).toHaveLength(39);
       viewer.handleInput("?");
-      for (let i = 0; i < 10; i++) viewer.handleInput("=");
+      expect(viewer.render(100)).toHaveLength(39);
+      viewer.handleInput("v");
+      viewer.handleInput("c");
+      viewer.handleInput("first");
+      viewer.handleInput("\r");
+      viewer.handleInput("second");
+      expect(viewer.render(100)).toHaveLength(39);
 
-      expect(viewer.render(100).length).toBeLessThanOrEqual(34);
+      host.setTerminalSizeSource(() => ({ columns: 100, rows: 50 }));
+      expect(viewer.render(100)).toHaveLength(49);
     } finally {
-      if (rows) Object.defineProperty(process.stdout, "rows", rows);
-      else delete (process.stdout as { rows?: number }).rows;
+      host.setTerminalSizeSource(() => ({ columns: process.stdout.columns, rows: process.stdout.rows }));
     }
   });
   it("groups every visual row produced by one wrapped source line", async () => {
@@ -389,42 +401,27 @@ describe("file viewer word wrapping", () => {
 
     const { root, filePath } = await createChangedFile();
     const error = "git failed\u001b[31m\nretry";
-    vi.resetModules();
-    vi.doMock("node:child_process", async importOriginal => {
-      const actual = await importOriginal<typeof import("node:child_process")>();
-      return {
-        ...actual,
-        execFileSync: (_command: string, args: string[]) => {
-          if (args[0] === "rev-parse") return "true";
-          throw error;
-        },
-      };
-    });
+    const failedGit = spyOn(childProcess, "execFileSync").mockImplementation(((_command: string, args: string[]) => {
+      if (args[0] === "rev-parse") return "true";
+      throw error;
+    }) as typeof childProcess.execFileSync);
     try {
-      const { loadFileContent: loadWithFailedDiff } = await import("../src/file-viewer.ts");
-      const diffError = loadWithFailedDiff(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+      const diffError = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
       expect(diffError.lines).toEqual(["Diff error: git failed�[31m�retry"]);
       expect(diffError.lines[0]).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
     } finally {
-      vi.doUnmock("node:child_process");
-      vi.resetModules();
+      failedGit.mockRestore();
     }
   });
 
   it("formats primitive file load failures safely", async () => {
     const filePath = await createSourceFile("export const value = true;", "primitive-error.ts");
-    vi.resetModules();
-    vi.doMock("node:fs", async importOriginal => {
-      const actual = await importOriginal<typeof import("node:fs")>();
-      return { ...actual, readFileSync: () => { throw "read failed\u001b[31m\nretry"; } };
-    });
+    const failedRead = spyOn(fs, "readFileSync").mockImplementation(() => { throw "read failed\u001b[31m\nretry"; });
     try {
-      const { loadFileContent: loadWithFailedRead } = await import("../src/file-viewer.ts");
-      const fileError = loadWithFailedRead(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+      const fileError = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
       expect(fileError.lines).toEqual(["Error loading file: read failed�[31m�retry"]);
     } finally {
-      vi.doUnmock("node:fs");
-      vi.resetModules();
+      failedRead.mockRestore();
     }
   });
   it("keeps non-selectable previews navigable while blocking search, selection, and comments", async () => {
@@ -435,7 +432,6 @@ describe("file viewer word wrapping", () => {
     viewer.setFile({ name: "blocked.txt", path: filePath, isDirectory: false, gitStatus: "M" });
     viewer.handleInput("w");
     expect(wordWrapByPath.has(filePath)).toBe(false);
-    const fullHeight = viewer.render(80).length;
     expect(viewer.render(80)[0]).toContain("[DIFF]");
     expect(viewer.render(80)[0]).not.toMatch(/\[(?:NO )?WRAP\]/);
     viewer.handleInput("w");
@@ -446,12 +442,10 @@ describe("file viewer word wrapping", () => {
     viewer.handleInput("d");
     expect(viewer.render(80)[0]).not.toContain("[DIFF]");
     viewer.handleInput("\u001b[6~");
-    viewer.handleInput("-");
-    expect(viewer.render(80).length).toBeLessThan(fullHeight);
     viewer.handleInput("/");
     viewer.handleInput("v");
     viewer.handleInput("c");
-    expect(viewer.render(80)[0]).not.toContain(CURSOR_MARKER);
+    expect(viewer.render(80)[0]).not.toContain(`${CURSOR_MARKER}█`);
     expect(comments).toEqual([]);
   });
 
@@ -872,7 +866,6 @@ describe("file viewer word wrapping", () => {
     );
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false });
-    initTheme();
     viewer.render(24);
     viewer.handleInput("w");
 
@@ -895,7 +888,6 @@ describe("file viewer word wrapping", () => {
     );
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false });
-    initTheme();
     viewer.render(80);
     viewer.handleInput("w");
 
@@ -917,7 +909,6 @@ describe("file viewer word wrapping", () => {
     );
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false });
-    initTheme();
     viewer.render(24);
     viewer.handleInput("w");
 
@@ -941,7 +932,6 @@ describe("file viewer word wrapping", () => {
     );
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false });
-    initTheme();
     viewer.render(24);
     viewer.handleInput("w");
     viewer.handleInput("j");
@@ -958,7 +948,6 @@ describe("file viewer word wrapping", () => {
     const comments: Array<{ payload: CommentPayload; comment: string }> = [];
     const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, (payload, comment) => comments.push({ payload, comment }));
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false });
-    initTheme();
     const noWrap = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderMarkdown: true, wordWrap: false }, theme);
     const wrapped = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderMarkdown: true, wordWrap: true }, theme);
     expect(wrapped.lines.length).toBeGreaterThan(noWrap.lines.length);
@@ -988,7 +977,6 @@ describe("file viewer word wrapping", () => {
   it("leaves diff mode when a refreshed Markdown file becomes untracked", async () => {
     const filePath = await createSourceFile("# Title\n", "README.md");
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
-    initTheme();
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false, gitStatus: " M" });
     expect(viewer.render(100)[0]).toContain("[DIFF]");
     expect(viewer.render(100).at(-1)).toContain("d: diff");
@@ -1016,7 +1004,6 @@ describe("file viewer word wrapping", () => {
   it("toggles Markdown rendering with r", async () => {
     const filePath = await createSourceFile("# Title\n\nText\n", "README.md");
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
-    initTheme();
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false, gitStatus: "??" });
     await new Promise(resolve => setTimeout(resolve, 20));
 
@@ -1035,7 +1022,6 @@ describe("file viewer word wrapping", () => {
     expect(viewer.render(100)[0]).not.toContain("[RAW]");
   });
   it("positions source lines in raw Markdown and clamps beyond the last line", async () => {
-    initTheme();
     const content = `${Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join("\n")}`;
     const filePath = await createSourceFile(content, "notes.md");
     const preview = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir(), readOnly: true }, theme, () => {});
@@ -1048,7 +1034,6 @@ describe("file viewer word wrapping", () => {
     expect(clamped).toContain("40 │ line 40");
   });
   it("shows both endpoints of a requested source range when the viewport can fit them", async () => {
-    initTheme();
     const content = Array.from({ length: 200 }, (_, index) => `line ${index + 1}`).join("\n");
     const filePath = await createSourceFile(content, "range.md");
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir() }, theme, () => {});
@@ -1066,7 +1051,6 @@ describe("file viewer word wrapping", () => {
     expect(viewer.render(80).join("\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).toContain("200 │ line 200");
   });
   it("keeps a fitting source range visible after rewrapping at a narrower width", async () => {
-    initTheme();
     const content = Array.from({ length: 200 }, (_, index) => `line ${index + 1} ${"x".repeat(84)}`).join("\n");
     const filePath = await createSourceFile(content, "wrapped-range.md");
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir(), wordWrapByPath: new Map([[filePath, true]]) }, theme, () => {});
@@ -1079,7 +1063,6 @@ describe("file viewer word wrapping", () => {
   });
 
   it("releases range positioning when a search has no matches", async () => {
-    initTheme();
     const content = Array.from({ length: 200 }, (_, index) => `line ${index + 1} ${"x".repeat(84)}`).join("\n");
     const filePath = await createSourceFile(content, "searched-range.md");
     const viewer = createViewer({ getRoot: () => tmpdir(), projectCwd: tmpdir(), wordWrapByPath: new Map([[filePath, true]]) }, theme, () => {});

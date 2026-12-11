@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "bun:test";
 
 import { createOverlayActivityPresenter } from "../src/overlay-activity.ts";
+import { advanceTimersByTimeAsync } from "./timers.ts";
 
 describe("overlay activity presentation", () => {
   it("suppresses short scan activity but reveals a scan that outlasts the delay", async () => {
@@ -11,11 +12,11 @@ describe("overlay activity presentation", () => {
 
       expect(presenter.present("scanning...", "/root-a")).toBe("");
       expect(presenter.present("scanning... ⚠ retrying", "/root-a")).toBe("⚠ retrying");
-      await vi.advanceTimersByTimeAsync(149);
+      await advanceTimersByTimeAsync(149);
       expect(requestRender).not.toHaveBeenCalled();
       expect(presenter.present("scanning...", "/root-a")).toBe("");
 
-      await vi.advanceTimersByTimeAsync(1);
+      await advanceTimersByTimeAsync(1);
       expect(requestRender).toHaveBeenCalledOnce();
       expect(presenter.present("scanning...", "/root-a")).toBe("scanning...");
 

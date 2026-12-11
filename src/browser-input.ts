@@ -1,4 +1,4 @@
-import { Key, matchesKey } from "@earendil-works/pi-tui";
+import { Key, matchesKey } from "./host";
 
 export interface BrowserInputContext {
   queryActive: boolean;
@@ -25,7 +25,6 @@ export type BrowserInputCommand =
   | { type: "expand-or-open" }
   | { type: "collapse" }
   | { type: "page"; direction: 1 | -1 }
-  | { type: "resize"; direction: 1 | -1 }
   | { type: "toggle-expanded-changes" }
   | { type: "toggle-changes" }
   | { type: "navigate-change"; direction: 1 | -1 };
@@ -55,8 +54,6 @@ function classifyNormalBrowserInput(data: string): BrowserInputCommand {
   if (matchesKey(data, "h") || matchesKey(data, Key.left)) return { type: "collapse" };
   if (matchesKey(data, Key.pageDown)) return { type: "page", direction: 1 };
   if (matchesKey(data, Key.pageUp)) return { type: "page", direction: -1 };
-  if (matchesKey(data, "+") || matchesKey(data, "=")) return { type: "resize", direction: 1 };
-  if (matchesKey(data, "-") || matchesKey(data, "_")) return { type: "resize", direction: -1 };
   if (matchesKey(data, "shift+c")) return { type: "toggle-expanded-changes" };
   if (matchesKey(data, "c")) return { type: "toggle-changes" };
   if (matchesKey(data, "]")) return { type: "navigate-change", direction: 1 };
