@@ -3,7 +3,7 @@
   "version": "0.9.0",
   "description": "In-terminal file browser, viewer, and diff overlay for omp (oh-my-pi). A port of pi-files-widget-overlay.",
   "license": "MIT",
-  "author": "tallshort",
+  "author": "Michael K. Essandoh",
   "private": true,
   "type": "module",
   "repository": {
