@@ -2,15 +2,19 @@
 
 An in-terminal file browser, file viewer, and Git diff overlay for [omp](https://omp.sh) (oh-my-pi).
 
-## Origin
+## Attribution
 
-This is a port of [tallshort/pi-files-widget-overlay](https://github.com/tallshort/pi-files-widget-overlay) to omp, itself an overlay-focused fork of [tmustier/pi-extensions — files-widget](https://github.com/tmustier/pi-extensions/tree/main/files-widget). omp replaced Pi's pi-tui component API, so the upstream extension does not load there; `src/host.ts` holds everything that differs.
+This is a port of [pi-files-widget-overlay](https://github.com/tallshort/pi-files-widget-overlay) by [tallshort](https://github.com/tallshort), who wrote the file browser, viewer, Git diff and comment flow this repository runs on. That project is an overlay-focused fork of [files-widget](https://github.com/tmustier/pi-extensions/tree/main/files-widget) by [Thomas Mustier](https://github.com/tmustier). Both are MIT-licensed, and their copyright notices are kept in [LICENSE](LICENSE).
+
+The port exists because omp replaced Pi's pi-tui component API, so the original extension does not load there. It adapts the original to omp's extension API (`src/host.ts` holds everything host-specific) and draws it fullscreen.
 
 ## Screenshots
 
 ![Browser with preview](demo.png)
 
 ![Selected lines and comment editor](demo2.png)
+
+The screenshots are from the original Pi extension, which draws the same views in a bordered floating overlay.
 
 ## Install
 
@@ -142,4 +146,4 @@ The first path must be accessible and is the initial root. Press `Tab` or `Shift
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Copyright Thomas Mustier and tallshort; see [Attribution](#attribution).
