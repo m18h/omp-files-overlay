@@ -3,9 +3,10 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, relative, sep } from "node:path";
 
 import { DEFAULT_VIEWER_HEIGHT, getPanelHeight, SEARCH_SCROLL_OFFSET } from "./constants";
+import { convertDocument, documentKind } from "./document";
 import { loadFileContent, type RenderedLines } from "./file-viewer";
 import type { FileNode } from "./types";
-import { isIgnoredStatus, isImagePath, isMarkdownPath, isUntrackedStatus, sanitizeTerminalLabel } from "./utils";
+import { isIgnoredStatus, isImagePath, isUntrackedStatus, sanitizeTerminalLabel } from "./utils";
 import { createViewerCommentEditor, type CommentScope } from "./viewer-comment-editor";
 import { classifyViewerInput, type ViewerInputCommand } from "./viewer-input";
 import { createViewerSearch } from "./viewer-search";
@@ -35,7 +36,11 @@ interface ViewerState {
   renderedLines: RenderedLines;
   rawContent: string;
   diffMode: boolean;
-  renderMarkdown: boolean;
+  renderDocument: boolean;
+  /** The lines are a placeholder for an HTML or PDF conversion still running. */
+  contentPending: boolean;
+  /** Lines of a PDF's extracted text; the browser's count for its node is of the raw bytes. */
+  extractedLineCount: number | undefined;
   wordWrap: boolean;
   mode: ViewerMode;
   lastRenderWidth: number;
@@ -85,7 +90,9 @@ export function createViewer(
     renderedLines: { lines: [], rowGroups: [], logicalLines: [] },
     rawContent: "",
     diffMode: false,
-    renderMarkdown: true,
+    renderDocument: true,
+    contentPending: false,
+    extractedLineCount: undefined,
     wordWrap: false,
     mode: "normal",
     lastRenderWidth: 0,
@@ -96,29 +103,36 @@ export function createViewer(
   };
 
   function canShowDiff(file: FileNode | null): boolean {
-    return !!file?.gitStatus && !isUntrackedStatus(file.gitStatus) && !isIgnoredStatus(file.gitStatus);
+    return !!file?.gitStatus && !isUntrackedStatus(file.gitStatus) && !isIgnoredStatus(file.gitStatus) && documentKind(file.path) !== "pdf";
   }
-  function isMarkdownFile(): boolean {
-    return !!state.file && isMarkdownPath(state.file.path);
-  }
-
-  function isRenderedMarkdownMode(): boolean {
-    return isMarkdownFile() && !state.diffMode && state.renderMarkdown;
+  function isDocumentFile(): boolean {
+    return !!state.file && documentKind(state.file.path) !== undefined;
   }
 
-  function switchMarkdownToRaw(): boolean {
-    if (!isRenderedMarkdownMode()) return false;
-    state.renderMarkdown = false;
+  function isRenderedDocumentMode(): boolean {
+    return isDocumentFile() && !state.diffMode && state.renderDocument;
+  }
+
+  /** A finished conversion reloads the file still shown; one for a file since left is dropped. */
+  function handleDocumentSettled(path: string): void {
+    if (state.file?.path !== path) return;
+    state.lastRenderWidth = 0;
+    requestRender?.();
+  }
+
+  function switchDocumentToRaw(): boolean {
+    if (!isRenderedDocumentMode()) return false;
+    state.renderDocument = false;
     viewport.reset();
     const width = state.lastRenderWidth || terminalSize().columns || 80;
     reloadContent(width);
     return true;
   }
 
-  function toggleMarkdownMode(): void {
-    if (!isMarkdownFile() || state.diffMode) return;
+  function toggleRenderedMode(): void {
+    if (!isDocumentFile() || state.diffMode) return;
     viewport.clearRangeIntent();
-    state.renderMarkdown = !state.renderMarkdown;
+    state.renderDocument = !state.renderDocument;
     state.wrappable = false;
     state.lastRenderWidth = 0;
     search.reset();
@@ -151,11 +165,19 @@ export function createViewer(
   function refreshRawContent(): void {
     if (!state.file) return;
 
+    state.extractedLineCount = undefined;
     try {
       const fileStat = statSync(state.file.path);
       if (isImagePath(state.file.path)) {
         state.rawContent = "";
         state.file.lineCount = undefined;
+        state.lastLoadedMtimeMs = fileStat.mtimeMs;
+        return;
+      }
+      if (documentKind(state.file.path) === "pdf") {
+        const conversion = convertDocument(state.file.path, "pdf", handleDocumentSettled);
+        state.rawContent = conversion.status === "ready" ? conversion.markdown : "";
+        if (conversion.status === "ready") state.extractedLineCount = state.rawContent.split("\n").length;
         state.lastLoadedMtimeMs = fileStat.mtimeMs;
         return;
       }
@@ -223,7 +245,7 @@ export function createViewer(
 
   function reloadContent(width: number): void {
     if (!state.file) return;
-    const restoreRenderedMarkdown = isRenderedMarkdownMode() && state.lastRenderWidth !== 0 && state.lastRenderWidth !== width;
+    const restoreRenderedMarkdown = isRenderedDocumentMode() && state.lastRenderWidth !== 0 && state.lastRenderWidth !== width;
     const markdownAnchor = restoreRenderedMarkdown ? captureRenderedMarkdownAnchor() : null;
     const viewportAnchor = viewport.captureAnchor();
     const preserveSelection = state.mode === "select" || state.mode === "comment";
@@ -231,10 +253,19 @@ export function createViewer(
     const hasChanges = !!state.file.gitStatus;
     const result = loadFileContent(
       state.file.path,
-      { cwd: getRoot(), diffMode: state.diffMode, hasChanges, width, renderMarkdown: state.renderMarkdown, wordWrap: state.wordWrap },
+      {
+        cwd: getRoot(),
+        diffMode: state.diffMode,
+        hasChanges,
+        width,
+        renderDocument: state.renderDocument,
+        wordWrap: state.wordWrap,
+        onDocumentSettled: handleDocumentSettled,
+      },
       theme
     );
     state.renderedLines = result;
+    state.contentPending = result.pending === true;
     viewport.setLayout(result.rowGroups, result.logicalLines.length);
     state.selectable = result.selectable !== false;
     state.wrappable = result.wrappable !== false;
@@ -242,15 +273,15 @@ export function createViewer(
       state.rawContent = "";
       setMode("normal");
     }
-    const anchoredRow = markdownAnchor && result.renderedMarkdown
+    const anchoredRow = markdownAnchor && result.rendered
       ? findRenderedMarkdownAnchor(markdownAnchor.text, markdownAnchor.rowOffset)
       : null;
-    if (restoreRenderedMarkdown && result.renderedMarkdown) {
+    if (restoreRenderedMarkdown && result.rendered) {
       viewport.setPosition(anchoredRow ?? 0, anchoredRow === null ? 0 : Math.max(0, anchoredRow - (markdownAnchor?.viewportOffset ?? 0)));
     } else {
       viewport.restoreAnchor(viewportAnchor, preserveSelection);
     }
-    state.renderMarkdown = result.renderedMarkdown;
+    state.renderDocument = result.rendered;
     state.lastRenderWidth = width;
     if (search.snapshot().query) revealSearchLine(search.refresh(searchableLines(), true));
   }
@@ -317,8 +348,8 @@ export function createViewer(
     let modeHint = "";
     if (state.diffMode) {
       modeHint = theme.fg("warning", " [DIFF]");
-    } else if (isMarkdownFile()) {
-      modeHint = theme.fg("accent", state.renderMarkdown ? " [RENDERED]" : " [RAW]");
+    } else if (isDocumentFile()) {
+      modeHint = theme.fg("accent", state.renderDocument ? " [RENDERED]" : " [RAW]");
     }
     header += modeHint;
     if (state.wrappable) header += theme.fg("accent", state.wordWrap ? " [WRAP]" : " [NO WRAP]");
@@ -329,6 +360,7 @@ export function createViewer(
       header += selectionHint;
     }
 
+    const lineCount = documentKind(state.file.path) === "pdf" ? state.extractedLineCount : state.file.lineCount;
     if (state.file.diffStats) {
       if (state.file.diffStats.additions > 0) {
         header += theme.fg("success", ` +${state.file.diffStats.additions}`);
@@ -336,13 +368,11 @@ export function createViewer(
       if (state.file.diffStats.deletions > 0) {
         header += theme.fg("error", ` -${state.file.diffStats.deletions}`);
       }
-    } else if (isUntracked && state.file.lineCount !== undefined) {
-      header += theme.fg("success", ` +${state.file.lineCount}`);
+    } else if (isUntracked && lineCount !== undefined) {
+      header += theme.fg("success", ` +${lineCount}`);
     }
 
-    if (state.file.lineCount !== undefined) {
-      header += theme.fg("dim", ` ${state.file.lineCount}L`);
-    }
+    if (lineCount !== undefined) header += theme.fg("dim", ` ${lineCount}L`);
 
     const searchState = search.snapshot();
     let searchPosition = "";
@@ -418,7 +448,7 @@ export function createViewer(
     } else if (readOnly) {
       helpLines = ["Preview — select a file in the browser"];
     } else {
-      const markdownHelp = isMarkdownFile() && !state.diffMode ? "  m/r: raw/render" : "";
+      const markdownHelp = isDocumentFile() && !state.diffMode ? "  m/r: raw/render" : "";
       const diffHelp = canShowDiff(state.file) ? "  d: diff" : "";
       const wrapHelp = state.wrappable ? "  w: wrap" : "";
       helpLines = state.showFullHelp
@@ -473,7 +503,8 @@ export function createViewer(
       pendingSourceEndLine = sourceEndLine;
       viewport.reset();
       state.diffMode = sourceLine === undefined && canShowDiff(file);
-      state.renderMarkdown = sourceLine === undefined && isMarkdownPath(file.path);
+      state.renderDocument = sourceLine === undefined && documentKind(file.path) !== undefined;
+      state.contentPending = false;
       state.wordWrap = wordWrapByPath?.get(file.path) ?? false;
       state.wrappable = false;
       state.showFullHelp = false;
@@ -501,7 +532,7 @@ export function createViewer(
         state.diffMode = false;
         setMode("normal");
         viewport.setPosition(0, 0);
-        state.renderMarkdown = !!file && isMarkdownPath(file.path);
+        state.renderDocument = !!file && documentKind(file.path) !== undefined;
         state.wrappable = false;
         state.lastRenderWidth = 0;
         refreshRawContent();
@@ -518,7 +549,8 @@ export function createViewer(
       viewport.setLayout([], 0);
       viewport.reset();
       state.rawContent = "";
-      state.renderMarkdown = true;
+      state.renderDocument = true;
+      state.contentPending = false;
       state.wordWrap = false;
       state.wrappable = false;
       state.showFullHelp = false;
@@ -537,7 +569,8 @@ export function createViewer(
       const footer = renderFooter(width);
       const panelHeight = getPanelHeight(DEFAULT_VIEWER_HEIGHT, VIEWER_CHROME_ROWS + footer.length);
       if (viewport.snapshot().height !== panelHeight) viewport.resize(panelHeight);
-      if (pendingSourceLine !== undefined) {
+      // A source line waits for a PDF's extracted text rather than clamping to the placeholder.
+      if (pendingSourceLine !== undefined && !state.contentPending) {
         if (pendingSourceEndLine !== undefined) viewport.revealRangeStart(pendingSourceLine);
         else viewport.navigate({ type: "line", lineNumber: pendingSourceLine }, false);
         pendingSourceLine = undefined;
@@ -620,7 +653,7 @@ export function createViewer(
           else return { type: "close" };
           break;
         case "start-search":
-          switchMarkdownToRaw();
+          switchDocumentToRaw();
           search.reset();
           setMode("search");
           break;
@@ -656,13 +689,13 @@ export function createViewer(
           viewport.setPosition(0, 0);
           break;
         case "toggle-markdown":
-          toggleMarkdownMode();
+          toggleRenderedMode();
           break;
         case "toggle-selection":
           if (state.mode === "select") {
             setMode("normal");
           } else {
-            switchMarkdownToRaw();
+            switchDocumentToRaw();
             viewport.beginSelection();
             state.mode = "select";
           }

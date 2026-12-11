@@ -36,10 +36,10 @@ The overlay is fullscreen: the browser's and the viewer's content areas take eve
 ### Viewer and comments
 
 - The viewer keeps a real line cursor. `j`/`k` move the cursor and scroll only as needed to keep it visible; the active line is highlighted. `PgUp`/`PgDn` and `Ctrl-U`/`Ctrl-D` scroll the viewport by half a page of rendered rows, retaining the cursor when it remains visible or moving it to the newly visible first logical line. `g`/`G` jump to the top/bottom, and a numeric prefix with `G` jumps to a logical line in the current view.
-- Word wrap is disabled by default; `w` toggles it for code, diffs, and rendered Markdown.
+- Word wrap is disabled by default; `w` toggles it for code, diffs, and rendered documents.
 - `/` opens viewer search; pressing `/` again clears the query, `Esc` cancels active search, and `Backspace` cancels when the query is empty. `Enter` returns to normal viewer help while the header displays a retained query as `/foo (Esc clears)` with its match position, including `[0/0]` when no line matches. The next `Esc` clears a retained query; a further `Esc` returns to the browser. `?` toggles between a curated one-line hint and complete two-line viewer keybindings.
 - `v` starts or ends selection. The selection uses the existing gutter: `▸` marks the endpoint and `┃` marks the intervening lines.
-- In the normal, non-diff Markdown view, `m` or `r` toggles rendered and raw source. Searching or selecting rendered Markdown first switches to raw mode, keeping match positions and comments source-aligned. On a terminal-width change, the viewer restores the current paragraph by matching rendered text; if no match is available, it resets to the top.
+- Markdown, HTML, and PDF files are documents: they open rendered, and in the normal, non-diff view `m` or `r` toggles rendered and raw source. A PDF's source is its extracted text, whose `<!-- Page N -->` comments the rendered view shows as page labels; PDFs have no diff view. Searching or selecting a rendered document first switches to raw mode, keeping match positions and comments source-aligned. On a terminal-width change, the viewer restores the current paragraph by matching rendered text; if no match is available, it resets to the top.
 - `d` toggles the unified diff of a changed tracked file. The extension removes Git's file headers and hunk metadata before displaying selectable diff lines. Comments use the visible diff excerpt and identify it as a diff comment rather than treating display positions as source line numbers.
 - `c` opens a multiline comment editor for the selected lines. In selection mode, `C` opens the same editor for the whole file and sends `@file: comment` without line or selected-text context. `←`/`→` move the editing cursor; `Ctrl+Enter`, `Ctrl+D`, or supported `Alt+Enter` sends the comment. When Pi is streaming, the comment is queued as a follow-up; otherwise it is sent immediately.
 - In normal viewer mode, `q`, `Esc`, or `←` return to the browser. `Esc` leaves selection or cancels the comment editor; `q` or `Esc` from the browser closes the overlay.
@@ -59,6 +59,7 @@ src/index.ts
             ├─ src/git.ts: Git status, lists, stats, and repository-root translation
             └─ src/viewer.ts
                  ├─ src/file-viewer.ts: Pi-highlighted code, Pi Markdown, unified diff
+                 ├─ src/document.ts: document kinds and the cached HTML/PDF → Markdown conversion
                  ├─ src/viewer-search.ts: viewer query input and match navigation
                  ├─ src/viewer-comment-editor.ts: multiline comment input and rendering
                  ├─ src/viewer-input.ts: ordered viewer key classification
@@ -74,6 +75,7 @@ The extension has no external runtime dependency beyond Pi and Node's built-in m
 
 - Code uses Pi's `highlightCode()` and the active Pi theme.
 - Markdown uses Pi TUI's `Markdown` renderer and Pi's Markdown theme.
+- HTML and PDF go through omp's native `renderHtml()` (full-page mode) and `pdfToMarkdown()` on a worker thread, then the Markdown renderer. Rendering stays synchronous: `src/document.ts` caches one conversion per path and file version (mtime and size, 16 files, files up to 20 MiB), the viewer shows a `Rendering…` placeholder that keeps the requested rendered/raw mode, and a settled conversion reloads the viewer only when it still shows that file. A pending `:line` target waits for a PDF's extracted text. Converted text has terminal-control characters replaced before rendering.
 - Diffs are generated with argument-based Git commands and parsed from NUL-delimited metadata, preserving special-character and rename/copy paths; unified-diff lines are then colored with Pi theme tokens.
 - Git is optional: browsing and normal file viewing still work outside a repository.
 - Images, unknown binary data, and terminal-control characters never reach the renderer; the viewer shows a size-bearing metadata placeholder instead.

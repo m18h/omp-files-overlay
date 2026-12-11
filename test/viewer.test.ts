@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi, type Mock } fro
 
 import { formatCommentMessage } from "../src/comment.ts";
 import { getPanelHeight } from "../src/constants.ts";
+import { convertDocument } from "../src/document.ts";
 import { loadFileContent } from "../src/file-viewer.ts";
 import * as host from "../src/host.ts";
 import { CURSOR_MARKER, type Theme } from "../src/host.ts";
@@ -53,6 +54,41 @@ async function createChangedFile(
   await execFile("git", ["commit", "-m", "initial"], { cwd: root });
   await writeFile(filePath, changedContent);
   return { root, filePath };
+}
+
+/** A PDF with one page per entry of `pages`, each showing that text in Helvetica. */
+function minimalPdf(pages: string[]): Buffer {
+  // Objects 1-3 are the catalog, page tree and font; each page adds its page and content objects.
+  const pageObject = (index: number) => 4 + index * 2;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    `<< /Type /Pages /Kids [${pages.map((_, index) => `${pageObject(index)} 0 R`).join(" ")}] /Count ${pages.length} >>`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  for (const [index, text] of pages.entries()) {
+    const stream = `BT /F1 18 Tf 72 720 Td (${text}) Tj ET`;
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${pageObject(index) + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`,
+      `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    );
+  }
+  let body = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(body.length);
+    body += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = body.length;
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}`;
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(body, "latin1");
+}
+
+/** Resolves once the file's current HTML or PDF conversion has finished. */
+function documentSettled(path: string, kind: "html" | "pdf"): Promise<unknown> {
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  if (convertDocument(path, kind, resolve).status !== "pending") resolve(path);
+  return promise;
 }
 
 let copyToClipboard: Mock<typeof host.copyToClipboard>;
@@ -296,11 +332,11 @@ describe("file viewer word wrapping", () => {
   it("groups every visual row produced by one wrapped source line", async () => {
     const filePath = await createSourceFile();
 
-    const loaded = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderDocument: false, wordWrap: false }, theme);
 
     expect(loaded.rowGroups).toEqual([0, 1, 2]);
 
-    const wrapped = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderMarkdown: false, wordWrap: true }, theme);
+    const wrapped = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderDocument: false, wordWrap: true }, theme);
     expect(wrapped.rowGroups.filter(group => group === 0)).toHaveLength(5);
     expect(wrapped.rowGroups.at(-1)).toBe(2);
   });
@@ -311,7 +347,7 @@ describe("file viewer word wrapping", () => {
       "demo.png"
     );
 
-    const loaded = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
 
     expect(loaded.lines).toEqual([
       "Image preview is unavailable in the overlay (0.0 KiB).",
@@ -341,24 +377,24 @@ describe("file viewer word wrapping", () => {
   ])("shows a safe placeholder for $s files", async (kind, content) => {
     const filePath = await createSourceFile(content, `unsafe-${kind}.txt`);
 
-    const loaded = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
 
     expect(loaded.lines[0]).toBe(`Preview unavailable: ${kind} file.`);
     expect(loaded.lines.join("\n")).not.toContain("\u001b");
   });
   it("renders valid Unicode text while rejecting C1 control characters", async () => {
     const unicodePath = await createSourceFile("const emoji = '🤖';\nconst punctuation = '“quoted”';\n", "unicode.ts");
-    const unicode = loadFileContent(unicodePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const unicode = loadFileContent(unicodePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
     expect(unicode.lines.join("\n")).toContain("🤖");
 
     const controlPath = await createSourceFile(new Uint8Array([0x63, 0xc2, 0x81]), "c1.txt");
-    const control = loadFileContent(controlPath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const control = loadFileContent(controlPath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
     expect(control.lines[0]).toBe("Preview unavailable: terminal-control file.");
   });
 
   it("does not render terminal-control content removed from a Git diff", async () => {
     const { root, filePath } = await createChangedFile("unsafe-diff.txt", "\u001b[31mold\n", "safe\n");
-    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderDocument: false, wordWrap: false }, theme);
 
     expect(loaded.lines).toEqual(["Diff preview unavailable: terminal-control content."]);
     expect(loaded.lines.join("\n")).not.toContain("\u001b");
@@ -375,18 +411,18 @@ describe("file viewer word wrapping", () => {
   });
   it("normalizes CRLF while rejecting a bare carriage return", async () => {
     const crlfPath = await createSourceFile("const first = 1;\r\nconst second = 2;\r\n", "crlf.ts");
-    const crlf = loadFileContent(crlfPath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const crlf = loadFileContent(crlfPath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
     expect(crlf.lines.join("\n")).not.toContain("\r");
 
     const controlPath = await createSourceFile("safe\runsafe\n", "bare-cr.txt");
-    const control = loadFileContent(controlPath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const control = loadFileContent(controlPath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
     expect(control.lines[0]).toBe("Preview unavailable: terminal-control file.");
   });
 
   it("normalizes CRLF Git diff output before rendering", async () => {
     const { root, filePath } = await createChangedFile("crlf-diff.ts", "const first = 1;\r\n", "const first = 2;\r\n");
 
-    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderDocument: false, wordWrap: false }, theme);
 
     expect(loaded.lines.join("\n")).not.toContain("\r");
     expect(loaded.logicalLines.join("\n")).toContain("const first = 2;");
@@ -394,7 +430,7 @@ describe("file viewer word wrapping", () => {
 
   it("sanitizes file and diff load errors before rendering", async () => {
     const unsafePath = join(tmpdir(), "missing\u001b[31m-file.ts");
-    const fileError = loadFileContent(unsafePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const fileError = loadFileContent(unsafePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
     expect(fileError.lines[0]).toContain("Error loading file:");
     expect(fileError.lines[0]).toContain("missing�[31m-file.ts");
     expect(fileError.lines[0]).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
@@ -406,7 +442,7 @@ describe("file viewer word wrapping", () => {
       throw error;
     }) as typeof childProcess.execFileSync);
     try {
-      const diffError = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+      const diffError = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderDocument: false, wordWrap: false }, theme);
       expect(diffError.lines).toEqual(["Diff error: git failed�[31m�retry"]);
       expect(diffError.lines[0]).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
     } finally {
@@ -418,7 +454,7 @@ describe("file viewer word wrapping", () => {
     const filePath = await createSourceFile("export const value = true;", "primitive-error.ts");
     const failedRead = spyOn(fs, "readFileSync").mockImplementation(() => { throw "read failed\u001b[31m\nretry"; });
     try {
-      const fileError = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+      const fileError = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 80, renderDocument: false, wordWrap: false }, theme);
       expect(fileError.lines).toEqual(["Error loading file: read failed�[31m�retry"]);
     } finally {
       failedRead.mockRestore();
@@ -774,7 +810,7 @@ describe("file viewer word wrapping", () => {
 
   it("loads a diff for a shell-like filename without executing it", async () => {
     const { root, filePath } = await createChangedFile("special $(touch injected).ts");
-    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderDocument: false, wordWrap: false }, theme);
 
     expect(loaded.logicalLines.join("\n")).toContain("export const value = 2;");
     await expect(stat(join(root, "injected"))).rejects.toThrow();
@@ -783,7 +819,7 @@ describe("file viewer word wrapping", () => {
   it("keeps a wrapped diff comment stable across widths", async () => {
     const { root, filePath } = await createChangedFile();
     const ansiTheme = { ...theme, fg: (_color: string, text: string) => `\x1b[38;5;123m${text}\x1b[0m` } as unknown as Theme;
-    const wrappedDiff = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 24, renderMarkdown: false, wordWrap: true }, ansiTheme);
+    const wrappedDiff = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 24, renderDocument: false, wordWrap: true }, ansiTheme);
     expect(wrappedDiff.lines.slice(1).some(line => line.includes("\x1b[38;5;123m"))).toBe(true);
 
     const comments: Array<{ payload: CommentPayload; comment: string }> = [];
@@ -837,7 +873,7 @@ describe("file viewer word wrapping", () => {
     await writeFile(stagedPath, "export const added = true;\n");
     await execFile("git", ["add", "added.ts"], { cwd: root });
 
-    const staged = loadFileContent(stagedPath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const staged = loadFileContent(stagedPath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderDocument: false, wordWrap: false }, theme);
     expect(staged.lines.join("\n")).toMatch(/\+ \d+ │ export const added = true;/);
 
     const untrackedPath = join(root, "untracked.ts");
@@ -852,7 +888,7 @@ describe("file viewer word wrapping", () => {
     await execFile("git", ["add", "changed.ts"], { cwd: root });
     await writeFile(filePath, "export const value = 3;\n");
 
-    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderMarkdown: false, wordWrap: false }, theme);
+    const loaded = loadFileContent(filePath, { cwd: root, diffMode: true, hasChanges: true, width: 80, renderDocument: false, wordWrap: false }, theme);
     const rendered = loaded.lines.join("\n");
     expect(rendered).toMatch(/- \d+ │ export const value = 2;/);
     expect(rendered).toMatch(/\+ \d+ │ export const value = 3;/);
@@ -948,8 +984,8 @@ describe("file viewer word wrapping", () => {
     const comments: Array<{ payload: CommentPayload; comment: string }> = [];
     const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, (payload, comment) => comments.push({ payload, comment }));
     viewer.setFile({ name: "README.md", path: filePath, isDirectory: false });
-    const noWrap = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderMarkdown: true, wordWrap: false }, theme);
-    const wrapped = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderMarkdown: true, wordWrap: true }, theme);
+    const noWrap = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderDocument: true, wordWrap: false }, theme);
+    const wrapped = loadFileContent(filePath, { cwd: tmpdir(), diffMode: false, hasChanges: false, width: 24, renderDocument: true, wordWrap: true }, theme);
     expect(wrapped.lines.length).toBeGreaterThan(noWrap.lines.length);
     expect(noWrap.lines.every(line => !line.endsWith(" "))).toBe(true);
 
@@ -1092,5 +1128,134 @@ describe("file viewer word wrapping", () => {
     expect(lines).toContain("ignored content");
     expect(lines).not.toContain("[DIFF]");
     expect(viewer.handleInput("d")).toEqual({ type: "none" });
+  });
+});
+
+describe("document rendering", () => {
+  it("renders HTML once converted and toggles to its highlighted source", async () => {
+    const html = "<html><head><title>Page</title><script>alert(1)</script></head><body><h1>Heading</h1><p>Some <b>bold</b> text</p></body></html>\n";
+    const filePath = await createSourceFile(html, "page.html");
+    const requestRender = vi.fn();
+    const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir(), requestRender }, theme, () => {});
+    viewer.setFile({ name: "page.html", path: filePath, isDirectory: false });
+
+    const pending = viewer.render(80);
+    expect(pending[0]).toContain("[RENDERED]");
+    expect(pending.join("\n")).toContain("Rendering…");
+    await documentSettled(filePath, "html");
+    expect(requestRender).toHaveBeenCalled();
+
+    const rendered = viewer.render(80).join("\n");
+    expect(rendered).toContain("Heading");
+    expect(rendered).toContain("Some bold text");
+    expect(rendered).not.toContain("<h1>");
+    expect(rendered).not.toContain("alert(1)");
+    expect(viewer.render(80).at(-1)).toContain("m/r: raw/render");
+
+    viewer.handleInput("r");
+    const raw = viewer.render(80);
+    expect(raw[0]).toContain("[RAW]");
+    expect(raw.join("\n")).toContain("1 │ <html>");
+  });
+
+  it("renders a PDF's extracted text and comments on its source lines", async () => {
+    const filePath = await createSourceFile(minimalPdf(["Hello PDF world"]), "doc.pdf");
+    const comments: CommentPayload[] = [];
+    const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, payload => comments.push(payload));
+    // The browser counts newlines in the PDF's bytes; the viewer shows the extracted text's lines.
+    viewer.setFile({ name: "doc.pdf", path: filePath, isDirectory: false, gitStatus: " M", lineCount: 33 });
+
+    const pending = viewer.render(80);
+    expect(pending[0]).not.toContain("33L");
+    expect(pending[0]).toContain("[RENDERED]");
+    expect(pending[0]).not.toContain("[DIFF]");
+    expect(pending.at(-1)).not.toContain("d: diff");
+    await documentSettled(filePath, "pdf");
+
+    const rendered = viewer.render(80);
+    expect(rendered.join("\n")).toContain("Hello PDF world");
+    expect(rendered.join("\n")).not.toContain("Preview unavailable");
+    const extracted = convertDocument(filePath, "pdf");
+    if (extracted.status !== "ready") throw new Error(`PDF conversion ${extracted.status}`);
+    expect(rendered[0]).toContain(` ${extracted.markdown.split("\n").length}L`);
+
+    viewer.handleInput("/");
+    for (const character of "Hello") viewer.handleInput(character);
+    viewer.handleInput("\r");
+    const raw = viewer.render(80);
+    expect(raw[0]).toContain("[RAW]");
+    expect(raw[0]).toContain("[1/1]");
+    viewer.handleInput("v");
+    viewer.handleInput("c");
+    viewer.handleInput("note");
+    viewer.handleInput("\u0004");
+    expect(comments[0]?.selectedText).toContain("Hello PDF world");
+  });
+
+  it("labels each PDF page in the rendered view and keeps the source markers raw", async () => {
+    const filePath = await createSourceFile(minimalPdf(["First page text", "Second page text"]), "pages.pdf");
+    const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, () => {});
+    viewer.setFile({ name: "pages.pdf", path: filePath, isDirectory: false });
+    viewer.render(80);
+    await documentSettled(filePath, "pdf");
+
+    const rendered = viewer.render(80).join("\n");
+    expect(rendered).toMatch(/── Page 1 ──[\s\S]*First page text[\s\S]*── Page 2 ──[\s\S]*Second page text/);
+    expect(rendered).not.toContain("<!--");
+
+    viewer.handleInput("r");
+    const raw = viewer.render(80).join("\n");
+    expect(raw).toContain("<!-- Page 2 -->");
+    expect(raw).not.toContain("── Page 2 ──");
+  });
+
+  it("opens a requested PDF source line once its text is extracted", async () => {
+    const filePath = await createSourceFile(minimalPdf(["First line"]), "lines.pdf");
+    await documentSettled(filePath, "pdf");
+    const extracted = convertDocument(filePath, "pdf");
+    if (extracted.status !== "ready") throw new Error(`PDF conversion ${extracted.status}`);
+    const lineCount = extracted.markdown.split("\n").length;
+    await writeFile(filePath, minimalPdf(["Changed line"]));
+    const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, () => {});
+    viewer.setFile({ name: "lines.pdf", path: filePath, isDirectory: false }, lineCount);
+
+    expect(viewer.render(80).join("\n")).toContain("Rendering…");
+    await documentSettled(filePath, "pdf");
+    const opened = viewer.render(80);
+    expect(opened[0]).toContain("[RAW]");
+    const cursorRow = opened.find(line => line.includes("<selectedBg>")) ?? "";
+    expect(cursorRow).toContain(`${lineCount} │`);
+  });
+
+  it("reports a PDF that cannot be converted", async () => {
+    const filePath = await createSourceFile("not a pdf\n", "broken.pdf");
+    const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, () => {});
+    viewer.setFile({ name: "broken.pdf", path: filePath, isDirectory: false });
+    viewer.render(80);
+    await documentSettled(filePath, "pdf");
+    expect(viewer.render(80).join("\n")).toContain("Unable to render: PDF conversion failed");
+  });
+
+  it("ignores a conversion that finishes after the viewer moved to another file", async () => {
+    const pdfPath = await createSourceFile(minimalPdf(["Left behind"]), "left.pdf");
+    const sourcePath = await createSourceFile("const value = 1;\n", "next.ts");
+    const requestRender = vi.fn();
+    const viewer = createViewer({ getRoot: () => dirname(pdfPath), projectCwd: tmpdir(), requestRender }, theme, () => {});
+    viewer.setFile({ name: "left.pdf", path: pdfPath, isDirectory: false });
+    viewer.render(80);
+    viewer.setFile({ name: "next.ts", path: sourcePath, isDirectory: false });
+    viewer.render(80);
+    await documentSettled(pdfPath, "pdf");
+    expect(requestRender).not.toHaveBeenCalled();
+    expect(viewer.render(80).join("\n")).toContain("const value = 1;");
+  });
+
+  it("renders .markdown files like .md files", async () => {
+    const filePath = await createSourceFile("# Notes\n\nBody\n", "notes.markdown");
+    const viewer = createViewer({ getRoot: () => dirname(filePath), projectCwd: tmpdir() }, theme, () => {});
+    viewer.setFile({ name: "notes.markdown", path: filePath, isDirectory: false });
+    const rendered = viewer.render(80);
+    expect(rendered[0]).toContain("[RENDERED]");
+    expect(rendered.join("\n")).not.toContain("# Notes");
   });
 });

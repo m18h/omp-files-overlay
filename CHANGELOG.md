@@ -4,6 +4,9 @@ All notable changes to this extension will be documented in this file.
 
 ## Unreleased
 
+### Added
+- Render HTML (`.html`, `.htm`, `.xhtml`) and PDF files in the viewer and preview through omp's native converters, with `m` / `r` toggling to HTML source or the PDF's extracted text and rendered PDFs labeling each page; `.markdown` files render like `.md`.
+
 ### Changed
 - Ported to omp (oh-my-pi) `>=19.4.9`: the overlay opens with `/files` or `/readfiles`, is fullscreen without a border and follows terminal resizes, and keeps its settings in `files-overlay.json` in the omp agent directory.
 - `@` content search uses omp's native search and lists up to 200 matching files.

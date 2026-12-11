@@ -9,7 +9,7 @@
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { getLanguageFromPath } from "@oh-my-pi/pi-coding-agent/utils/lang-from-path";
-import { grep, type GrepOutputMode } from "@oh-my-pi/pi-natives";
+import { grep, pdfToMarkdown, renderHtml, type GrepOutputMode } from "@oh-my-pi/pi-natives";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/render";
@@ -17,7 +17,7 @@ import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { resolve } from "node:path";
 
-export { copyToClipboard, getAgentDir, getLanguageFromPath, highlightCode, visibleWidth, wrap as wrapTextWithAnsi };
+export { copyToClipboard, getAgentDir, getLanguageFromPath, highlightCode, pdfToMarkdown, renderHtml, visibleWidth, wrap as wrapTextWithAnsi };
 
 /** The theme custom views receive. */
 export type Theme = ExtensionTheme;

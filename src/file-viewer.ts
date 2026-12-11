@@ -2,8 +2,9 @@ import { getLanguageFromPath, highlightCode, renderMarkdownRows, terminalSize, v
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 
+import { convertDocument, documentKind, type DocumentConversion } from "./document";
 import { isGitRepo } from "./git";
-import { formatErrorMessage, isImagePath, isMarkdownPath, stripLeadingEmptyLines } from "./utils";
+import { formatErrorMessage, isImagePath, stripLeadingEmptyLines } from "./utils";
 
 type UnifiedDiffLine = {
   kind: "add" | "remove" | "context";
@@ -90,9 +91,12 @@ function renderUnifiedDiff(diffOutput: string, width: number, theme: Theme, word
   return { lines, rowGroups, logicalLines };
 }
 export interface LoadedFileContent extends RenderedLines {
-  renderedMarkdown: boolean;
+  /** Whether the lines are a document rendered from Markdown rather than source. */
+  rendered: boolean;
   selectable?: boolean;
   wrappable?: boolean;
+  /** A document conversion is still running; the lines are a placeholder. */
+  pending?: boolean;
 }
 type UnsafeFileKind = "binary" | "terminal-control";
 
@@ -114,12 +118,44 @@ function unsafeFilePlaceholder(kind: UnsafeFileKind, size: number): LoadedFileCo
     `Preview unavailable: ${kind} file.`,
     `Size: ${(size / 1024).toFixed(1)} KiB. Open the file externally to inspect it.`,
   ];
-  return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, renderedMarkdown: false, selectable: false, wrappable: false };
+  return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, rendered: false, selectable: false, wrappable: false };
 }
 
 function unsafeDiffPlaceholder(kind: UnsafeFileKind): LoadedFileContent {
   const lines = [`Diff preview unavailable: ${kind} content.`];
-  return { lines, rowGroups: [0], logicalLines: lines, renderedMarkdown: false, selectable: false, wrappable: false };
+  return { lines, rowGroups: [0], logicalLines: lines, rendered: false, selectable: false, wrappable: false };
+}
+
+/** `pdfToMarkdown` opens each page with this HTML comment, which the Markdown renderer drops. */
+const PDF_PAGE_MARKER = /^<!-- Page (\d+) -->$/gm;
+
+/** Keeps the requested rendered/raw mode so the viewer does not flip it while a conversion runs. */
+function conversionPlaceholder(conversion: Exclude<DocumentConversion, { status: "ready" }>, rendered: boolean): LoadedFileContent {
+  const message = conversion.status === "pending" ? "Rendering…" : `Unable to render: ${conversion.message}`;
+  return { lines: [message], rowGroups: [0], logicalLines: [message], rendered, selectable: false, wrappable: false, pending: conversion.status === "pending" };
+}
+
+function renderMarkdownContent(markdown: string, width: number, wordWrap: boolean, theme: Theme): LoadedFileContent {
+  const lines = renderMarkdownRows(markdown, wordWrap ? width : 10_000, theme).map(line => line.trimEnd());
+  return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, rendered: true };
+}
+
+function renderSourceContent(raw: string, language: string | undefined, width: number, wordWrap: boolean, theme: Theme): LoadedFileContent {
+  const lineNumberWidth = Math.max(4, String(raw.split("\n").length).length);
+  const contentWidth = Math.max(1, width - lineNumberWidth - 3);
+  const highlighted = highlightCode(raw, language, theme);
+  const lines: string[] = [];
+  const rowGroups: number[] = [];
+  for (const [group, line] of highlighted.entries()) {
+    const lineNumber = theme.fg("dim", String(group + 1).padStart(lineNumberWidth));
+    const continuation = " ".repeat(lineNumberWidth);
+    const wrapped = wordWrap ? wrapTextWithAnsi(line, contentWidth) : [line];
+    lines.push(...wrapped.map((segment, segmentIndex) =>
+      `${segmentIndex === 0 ? lineNumber : continuation}${theme.fg("borderMuted", " │ ")}${segment}`
+    ));
+    rowGroups.push(...wrapped.map(() => group));
+  }
+  return { lines, rowGroups, logicalLines: raw.split("\n"), rendered: false };
 }
 
 export interface LoadFileContentOptions {
@@ -127,22 +163,25 @@ export interface LoadFileContentOptions {
   diffMode: boolean;
   hasChanges: boolean;
   width?: number;
-  renderMarkdown: boolean;
+  /** Render a Markdown, HTML, or PDF file instead of showing its source. */
+  renderDocument: boolean;
   wordWrap: boolean;
+  /** Runs with the path when an HTML or PDF conversion this load started finishes. */
+  onDocumentSettled?: (path: string) => void;
 }
 
 export function loadFileContent(
   filePath: string,
-  { cwd, diffMode, hasChanges, width, renderMarkdown, wordWrap }: LoadFileContentOptions,
+  { cwd, diffMode, hasChanges, width, renderDocument, wordWrap, onDocumentSettled }: LoadFileContentOptions,
   theme: Theme
 ): LoadedFileContent {
-  const isMarkdown = isMarkdownPath(filePath);
+  const kind = documentKind(filePath);
   const termWidth = width || terminalSize().columns || 80;
 
   try {
     try {
       if (statSync(filePath).isDirectory()) {
-        return { lines: ["Directory selected - expand it in the file tree instead of opening it."], rowGroups: [0], logicalLines: ["Directory selected - expand it in the file tree instead of opening it."], renderedMarkdown: false, wrappable: false };
+        return { lines: ["Directory selected - expand it in the file tree instead of opening it."], rowGroups: [0], logicalLines: ["Directory selected - expand it in the file tree instead of opening it."], rendered: false, wrappable: false };
       }
     } catch {
       // Ignore stat errors and fall through to normal handling
@@ -154,7 +193,15 @@ export function loadFileContent(
         `Image preview is unavailable in the overlay (${(size / 1024).toFixed(1)} KiB).`,
         "Open the file with an external image viewer instead.",
       ];
-      return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, renderedMarkdown: false, selectable: false, wrappable: false };
+      return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, rendered: false, selectable: false, wrappable: false };
+    }
+    // A PDF's source is the text extracted from it; it has no diff view.
+    if (kind === "pdf") {
+      const conversion = convertDocument(filePath, "pdf", onDocumentSettled);
+      if (conversion.status !== "ready") return conversionPlaceholder(conversion, renderDocument);
+      return renderDocument
+        ? renderMarkdownContent(conversion.markdown.replace(PDF_PAGE_MARKER, "*── Page $1 ──*"), termWidth, wordWrap, theme)
+        : renderSourceContent(conversion.markdown, "markdown", termWidth, wordWrap, theme);
     }
     const bytes = readFileSync(filePath);
     const unsafeKind = getUnsafeFileKind(bytes);
@@ -185,40 +232,28 @@ export function loadFileContent(
         }
 
         if (!diffOutput.trim()) {
-          return { lines: ["No diff available - file may be untracked or unchanged"], rowGroups: [0], logicalLines: ["No diff available - file may be untracked or unchanged"], renderedMarkdown: false, wrappable: false };
+          return { lines: ["No diff available - file may be untracked or unchanged"], rowGroups: [0], logicalLines: ["No diff available - file may be untracked or unchanged"], rendered: false, wrappable: false };
         }
         const unsafeDiffKind = getUnsafeFileKind(Buffer.from(diffOutput, "utf-8"));
         if (unsafeDiffKind) return unsafeDiffPlaceholder(unsafeDiffKind);
         diffOutput = diffOutput.replace(/\r\n/g, "\n");
-        return { ...renderUnifiedDiff(diffOutput, termWidth, theme, wordWrap), renderedMarkdown: false };
+        return { ...renderUnifiedDiff(diffOutput, termWidth, theme, wordWrap), rendered: false };
       } catch (error: unknown) {
         const message = `Diff error: ${formatErrorMessage(error)}`;
-        return { lines: [message], rowGroups: [0], logicalLines: [message], renderedMarkdown: false, wrappable: false };
+        return { lines: [message], rowGroups: [0], logicalLines: [message], rendered: false, wrappable: false };
       }
     }
 
-    if (isMarkdown && renderMarkdown) {
-      const lines = renderMarkdownRows(raw, wordWrap ? termWidth : 10_000, theme).map(line => line.trimEnd());
-      return { lines, rowGroups: lines.map((_, index) => index), logicalLines: lines, renderedMarkdown: true };
+    if (kind === "markdown" && renderDocument) return renderMarkdownContent(raw, termWidth, wordWrap, theme);
+    if (kind === "html" && renderDocument) {
+      const conversion = convertDocument(filePath, "html", onDocumentSettled);
+      if (conversion.status !== "ready") return conversionPlaceholder(conversion, true);
+      return renderMarkdownContent(conversion.markdown, termWidth, wordWrap, theme);
     }
 
-    const lineNumberWidth = Math.max(4, String(raw.split("\n").length).length);
-    const contentWidth = Math.max(1, termWidth - lineNumberWidth - 3);
-    const highlighted = highlightCode(raw, getLanguageFromPath(filePath), theme);
-    const lines: string[] = [];
-    const rowGroups: number[] = [];
-    for (const [group, line] of highlighted.entries()) {
-      const lineNumber = theme.fg("dim", String(group + 1).padStart(lineNumberWidth));
-      const continuation = " ".repeat(lineNumberWidth);
-      const wrapped = wordWrap ? wrapTextWithAnsi(line, contentWidth) : [line];
-      lines.push(...wrapped.map((segment, segmentIndex) =>
-        `${segmentIndex === 0 ? lineNumber : continuation}${theme.fg("borderMuted", " │ ")}${segment}`
-      ));
-      rowGroups.push(...wrapped.map(() => group));
-    }
-    return { lines, rowGroups, logicalLines: raw.split("\n"), renderedMarkdown: false };
+    return renderSourceContent(raw, getLanguageFromPath(filePath), termWidth, wordWrap, theme);
   } catch (error: unknown) {
     const message = `Error loading file: ${formatErrorMessage(error)}`;
-    return { lines: [message], rowGroups: [0], logicalLines: [message], renderedMarkdown: false, wrappable: false };
+    return { lines: [message], rowGroups: [0], logicalLines: [message], rendered: false, wrappable: false };
   }
 }

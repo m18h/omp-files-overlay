@@ -73,10 +73,6 @@ export function isChangedFile(node: Pick<FileNode, "gitStatus" | "agentModified"
   return !isIgnoredStatus(node.gitStatus) && (isChangedStatus(node.gitStatus) || Boolean(node.agentModified));
 }
 
-export function isMarkdownPath(path: string): boolean {
-  return path.toLowerCase().endsWith(".md");
-}
-
 const IMAGE_EXTENSIONS = new Set([".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"]);
 
 export function isImagePath(path: string): boolean {
